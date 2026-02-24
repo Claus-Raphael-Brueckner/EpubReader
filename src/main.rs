@@ -36,10 +36,17 @@ struct ResourceQuery {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
 enum IpcCommand {
-    Speak { content: String },
-    AddText { content: String }, // Dynamisches Nachlegen
-    Stop,                        // Sofortiger Abbruch
-    UpdateSettings { settings: TtsSettings },
+    Speak {
+        content: String,
+        settings: TtsSettings,
+    },
+    AddText {
+        content: String,
+    }, // Dynamisches Nachlegen
+    Stop, // Sofortiger Abbruch
+    UpdateSettings {
+        settings: TtsSettings,
+    },
 }
 
 use crate::tts_worker::TtsModule;
@@ -208,12 +215,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             if let Message::Text(text) = msg {
                 if let Ok(cmd) = serde_json::from_str::<IpcCommand>(&text) {
                     match cmd {
-                        IpcCommand::Speak { content } => {
-                            let settings = TtsSettings {
-                                voice: "en-us".to_string(),
-                                speed: 1.0,
-                                style_index: 0,
-                            };
+                        IpcCommand::Speak { content, settings } => {
                             // Den TTS-Vorgang anstoßen
                             state_for_recv.tts.speak(content, settings);
                         }
@@ -227,7 +229,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         IpcCommand::Stop => {
                             state_for_recv.tts.stop();
                         }
-                        IpcCommand::UpdateSettings { settings: _s } => {}
+                        IpcCommand::UpdateSettings { settings } => {
+                            state_for_recv.tts.update_settings(settings);
+                        }
                     }
                 }
             }

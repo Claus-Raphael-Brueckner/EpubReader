@@ -147,6 +147,10 @@ impl TtsModule {
     pub fn stop(&self) {
         let _ = self.tx.send(TtsCommand::ClearQueue);
     }
+
+    pub fn update_settings(&self, settings: TtsSettings) {
+        let _ = self.tx.send(TtsCommand::UpdateSettings { settings });
+    }
 }
 
 fn process_audio_sync(

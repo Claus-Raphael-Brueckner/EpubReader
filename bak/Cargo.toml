@@ -1,6 +1,0 @@
-[workspace]
-members = [
-	"epub-server",
-	"epub-ui",
-]
-resolver="2"

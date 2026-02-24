@@ -21,3 +21,4 @@ ndarray = "0.17.2" # KEINE Features hier!
 half = "2.6.0"
 lazy_static = "1.4"
 futures-util = "0.3.31"
+base64 = "0.21"

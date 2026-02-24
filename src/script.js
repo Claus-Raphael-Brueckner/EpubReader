@@ -1,4 +1,35 @@
 const menu = document.getElementById("custom-menu");
+
+// IPC Message Handler für Server-Antworten
+if (window.ipc && window.ipc.onMessage) {
+  window.ipc.onMessage((message) => {
+    try {
+      const data = JSON.parse(message);
+      console.log("IPC received:", data);
+
+      if (data.cmd === "epub_opened") {
+        console.log("EPUB opened successfully:", data.payload);
+
+        // Seite neu laden, um neues EPUB anzuzeigen
+        setTimeout(() => {
+          window.location.reload();
+        }, 1000);
+      } else if (data.cmd === "epub_error") {
+        console.error("EPUB open error:", data.payload);
+        alert(`Error loading EPUB: ${data.payload.error}`);
+
+        // Button zurücksetzen
+        const openFileButton = document.querySelector(".tts-open-file-button");
+        if (openFileButton) {
+          openFileButton.textContent = "Open eBook";
+          openFileButton.disabled = false;
+        }
+      }
+    } catch (e) {
+      console.error("Error parsing IPC message:", e);
+    }
+  });
+}
 let currentSelection = "";
 let socket;
 let audioContext = null;
@@ -8,6 +39,16 @@ let currentRange = null;
 let currentFullText = "";
 let metadataQueue = [];
 let currentHighlight = null;
+let cursorMarker = null;
+let cursorPosition = null; // { container: Node, offset: number }
+let isPlaying = false;
+let isPaused = false;
+let playbackQueue = [];
+let currentPlaybackIndex = 0;
+let isContinuousPlayback = false;
+let pausedAudioQueue = [];
+let spokenTextLength = 0;
+let currentPlaybackText = "";
 const SAMPLE_RATE = 24000;
 const SERVER_URL = "ws://127.0.0.1:63533/ws";
 
@@ -20,8 +61,10 @@ document.addEventListener("contextmenu", (event) => {
 });
 
 // 2. Menü schließen bei Linksklick
-document.addEventListener("click", () => {
+document.addEventListener("click", (event) => {
   menu.style.display = "none";
+  // Setze Cursor an Klickposition, wenn im Viewer geklickt wird
+  setCursorAtPosition(event);
 });
 
 document.addEventListener("selectionchange", () => {
@@ -34,9 +77,21 @@ document.addEventListener("selectionchange", () => {
     } else {
       currentRange = null;
     }
+    // Hide cursor marker when text is selected
+    if (cursorMarker) {
+      cursorMarker.style.display = "none";
+    }
+    // Remove cursor highlight
+    const cursorHighlight = document.querySelector(".cursor-highlight");
+    if (cursorHighlight) {
+      cursorHighlight.classList.remove("cursor-highlight");
+    }
+    cursorPosition = null;
   } else {
     currentRange = null;
   }
+  // Update button state
+  updatePlaybackButtons();
 });
 
 function stopAudio() {
@@ -60,85 +115,51 @@ function stopAudio() {
   }
 }
 
-function highlightText(start, end, text) {
+function highlightTextChunk(text) {
   removeHighlight();
 
-  // Wenn kein Range gespeichert ist, verwende Textsuche im Dokument
-  if (!currentRange) {
-    const viewer = document.getElementById("viewer");
-    if (!viewer) return;
-    const walker = document.createTreeWalker(
-      viewer,
-      NodeFilter.SHOW_TEXT,
-      null,
-    );
-    let offset = 0;
-    let targetNode = null;
-    let targetStart = 0;
-    while (walker.nextNode()) {
-      const node = walker.currentNode;
-      const nodeText = node.textContent;
-      if (offset + nodeText.length >= start) {
-        targetNode = node;
-        targetStart = start - offset;
-        break;
-      }
-      offset += nodeText.length;
-    }
-    if (targetNode) {
-      const newRange = document.createRange();
-      const endOffset = Math.min(
-        targetStart + (end - start),
-        targetNode.textContent.length,
-      );
-      newRange.setStart(targetNode, targetStart);
-      newRange.setEnd(targetNode, endOffset);
-      currentHighlight = document.createElement("span");
-      currentHighlight.className = "tts-highlight";
-      newRange.surroundContents(currentHighlight);
-    }
+  if (!text || text.trim().length === 0) {
     return;
   }
 
-  // Vereinfachte Annahme: Der Range besteht aus einem einzigen Textknoten
-  // Prüfe, ob Start- und End-Container dieselben sind und Textknoten
-  if (
-    currentRange.startContainer === currentRange.endContainer &&
-    currentRange.startContainer.nodeType === Node.TEXT_NODE
-  ) {
-    const node = currentRange.startContainer;
+  const viewer = document.getElementById("viewer");
+  if (!viewer) return;
+
+  // Suche den Text im gesamten Viewer
+  const walker = document.createTreeWalker(viewer, NodeFilter.SHOW_TEXT, null);
+
+  let found = false;
+  let currentNode = null;
+
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
     const nodeText = node.textContent;
 
-    // Berechne die Positionen innerhalb des gesamten Textknotens
-    const rangeStart = currentRange.startOffset;
-    const rangeEnd = currentRange.endOffset;
-    const totalLength = rangeEnd - rangeStart;
+    // Suche nach dem Text in diesem Knoten
+    const index = nodeText.indexOf(text);
+    if (index !== -1) {
+      currentNode = node;
+      found = true;
 
-    // Stelle sicher, dass Offsets innerhalb des ausgewählten Teils liegen
-    if (start > totalLength || end > totalLength || start > end) {
-      console.warn("Offsets außerhalb des ausgewählten Textteils");
-      // Fallback: Markiere den gesamten Range
+      // Erstelle Range für den gefundenen Text
+      const newRange = document.createRange();
+      newRange.setStart(currentNode, index);
+      newRange.setEnd(currentNode, index + text.length);
+
+      // Markiere den Text
       currentHighlight = document.createElement("span");
       currentHighlight.className = "tts-highlight";
-      currentRange.cloneRange().surroundContents(currentHighlight);
-      return;
+      newRange.surroundContents(currentHighlight);
+
+      break;
     }
+  }
 
-    // Erstelle neue Range innerhalb desselben Textknotens
-    const newRange = document.createRange();
-    newRange.setStart(node, rangeStart + start);
-    newRange.setEnd(node, rangeStart + end);
-
-    currentHighlight = document.createElement("span");
-    currentHighlight.className = "tts-highlight";
-    newRange.surroundContents(currentHighlight);
-  } else {
-    // Komplexerer Fall: Range umfasst mehrere Knoten
-    // Für jetzt: Markiere einfach den gesamten Range
-    console.warn("Range umfasst mehrere Knoten, markiere gesamten Bereich");
-    currentHighlight = document.createElement("span");
-    currentHighlight.className = "tts-highlight";
-    currentRange.cloneRange().surroundContents(currentHighlight);
+  if (!found) {
+    console.warn(
+      "Could not find text chunk in document:",
+      text.substring(0, 50) + "...",
+    );
   }
 }
 
@@ -153,6 +174,12 @@ function removeHighlight() {
     parent.normalize();
   }
   currentHighlight = null;
+
+  // Entferne auch Cursor-Highlight, wenn Text vorgelesen wird
+  const cursorHighlight = document.querySelector(".cursor-highlight");
+  if (cursorHighlight) {
+    cursorHighlight.classList.remove("cursor-highlight");
+  }
 }
 
 function read() {
@@ -166,6 +193,14 @@ function read() {
   updateTTSSettings();
 
   if (text && socket.readyState === WebSocket.OPEN) {
+    isPlaying = true;
+    isPaused = false;
+    playbackQueue = [];
+    currentPlaybackIndex = 0;
+    isContinuousPlayback = false; // Normale Auswahl, nicht kontinuierlich
+    currentPlaybackText = text;
+    spokenTextLength = 0;
+
     socket.send(
       JSON.stringify({
         type: "STOP",
@@ -179,13 +214,152 @@ function read() {
       }),
     );
     console.log("Anfrage gesendet:", text, "with settings:", ttsSettings);
+    updatePlaybackButtons();
+  }
+}
+
+function pausePlayback() {
+  if (!isPlaying) return;
+
+  if (isPaused) {
+    // Resume playback
+    isPaused = false;
+    if (audioContext && audioContext.state === "suspended") {
+      audioContext.resume();
+    }
+
+    // Wenn es kontinuierliche Wiedergabe ist, starte ab der gespeicherten Position neu
+    if (isContinuousPlayback && currentPlaybackText && spokenTextLength > 0) {
+      const remainingText = currentPlaybackText.substring(spokenTextLength);
+      if (remainingText.length > 0) {
+        console.log(
+          `Resuming continuous playback from position ${spokenTextLength}/${currentPlaybackText.length}`,
+        );
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: "STOP" }));
+          socket.send(
+            JSON.stringify({
+              type: "SPEAK",
+              content: remainingText,
+              settings: ttsSettings,
+            }),
+          );
+        }
+      } else {
+        console.log("Continuous playback completed, nothing to resume");
+        isPlaying = false;
+        updatePlaybackButtons();
+      }
+    }
+
+    console.log("Playback resumed");
+  } else {
+    // Pause playback
+    isPaused = true;
+    if (audioContext && audioContext.state === "running") {
+      audioContext.suspend();
+    }
+
+    // Wenn es kontinuierliche Wiedergabe ist, stoppe den Server
+    if (
+      isContinuousPlayback &&
+      socket &&
+      socket.readyState === WebSocket.OPEN
+    ) {
+      socket.send(JSON.stringify({ type: "STOP" }));
+      console.log("Stopped server TTS generation for pause");
+    }
+
+    console.log("Playback paused");
+  }
+  updatePlaybackButtons();
+}
+
+function stopPlayback() {
+  isPlaying = false;
+  isPaused = false;
+  playbackQueue = [];
+  currentPlaybackIndex = 0;
+  isContinuousPlayback = false;
+  currentPlaybackText = "";
+  spokenTextLength = 0;
+  pausedAudioQueue = [];
+
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    socket.send(
+      JSON.stringify({
+        type: "STOP",
+      }),
+    );
+  }
+
+  stopAudio();
+  console.log("Playback stopped");
+  updatePlaybackButtons();
+}
+
+function updatePlaybackButtons() {
+  const playButton = document.querySelector(".tts-play-button");
+  const pauseButton = document.querySelector(".tts-pause-button");
+  const stopButton = document.querySelector(".tts-stop-button");
+  const openFileButton = document.querySelector(".tts-open-file-button");
+
+  if (playButton) {
+    const sel = window.getSelection();
+    const hasSelection = sel.toString().trim().length > 0;
+    const hasCursor = cursorPosition !== null;
+
+    // Play button ist aktiv, wenn entweder Text ausgewählt ist oder Cursor positioniert ist
+    // UND nicht bereits spielt (außer wenn pausiert)
+    const canPlay = (hasSelection || hasCursor) && (!isPlaying || isPaused);
+    playButton.disabled = !canPlay;
+
+    // Update button text based on selection
+    if (hasSelection) {
+      playButton.textContent = "Play selection";
+    } else if (hasCursor) {
+      playButton.textContent = "Play from cursor";
+    }
+  }
+
+  if (pauseButton) {
+    if (isPlaying) {
+      pauseButton.textContent = isPaused ? "Resume" : "Pause";
+      pauseButton.disabled = false;
+    } else {
+      pauseButton.textContent = "Pause";
+      pauseButton.disabled = true;
+    }
+  }
+
+  if (stopButton) {
+    stopButton.disabled = !isPlaying;
+  }
+
+  if (openFileButton) {
+    // Open file button sollte immer aktiv sein, außer während des Ladens
+    // (wird separat in openEpubFile gehandhabt)
   }
 }
 
 function invoke(cmd, payload = {}) {
   if (window.ipc && window.ipc.postMessage) {
     const jsonString = JSON.stringify({ cmd: cmd, payload: payload });
+    console.log(`IPC sending: ${cmd}`, payload);
     window.ipc.postMessage(jsonString);
+  } else {
+    console.warn(`IPC not available for command: ${cmd}`);
+    // Fallback für Entwicklung: Simuliere Erfolg
+    if (cmd === "open_epub") {
+      console.log("Simulating EPUB open (IPC not available)");
+      setTimeout(() => {
+        const openFileButton = document.querySelector(".tts-open-file-button");
+        if (openFileButton) {
+          openFileButton.textContent = "Open eBook";
+          openFileButton.disabled = false;
+        }
+      }, 1000);
+    }
   }
 }
 
@@ -198,12 +372,12 @@ function connect() {
     // Initiale Einstellungen senden
     updateTTSSettings();
     // Play Button aktivieren
-    updatePlayButtonState();
+    updatePlaybackButtons();
   };
 
   socket.onclose = () => {
     // Play Button deaktivieren
-    updatePlayButtonState();
+    updatePlaybackButtons();
     setTimeout(connect, 2000);
   };
 
@@ -236,6 +410,12 @@ function initAudio() {
 }
 
 function handleAudioChunk(arrayBuffer) {
+  // Wenn pausiert, ignoriere den Chunk (er geht verloren)
+  if (isPaused) {
+    console.log("Ignoring audio chunk while paused");
+    return;
+  }
+
   initAudio();
 
   const i16Array = new Int16Array(arrayBuffer);
@@ -270,7 +450,9 @@ function handleAudioChunk(arrayBuffer) {
   if (metadataQueue.length > 0) {
     const metadata = metadataQueue.shift();
     removeHighlight();
-    highlightText(metadata.start_offset, metadata.end_offset, metadata.text);
+    highlightTextChunk(metadata.text);
+    // Aktualisiere gesprochene Textlänge für Pause/Resume
+    spokenTextLength += metadata.text.length;
   }
 
   source.start(nextStartTime);
@@ -330,10 +512,15 @@ const ttsControlCSS = `
   flex-direction: column;
   gap: 12px;
   min-width: 250px;
+  transform: translateY(-100%);
+  opacity: 0;
+  transition: transform 0.3s ease, opacity 0.3s ease, display 0.3s allow-discrete;
 }
 
 .tts-control-menu.expanded {
   display: flex;
+  transform: translateY(0);
+  opacity: 1;
 }
 
 .tts-control-group {
@@ -376,6 +563,90 @@ const ttsControlCSS = `
   background: #6c757d;
   cursor: not-allowed;
 }
+
+.tts-control-buttons {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.tts-pause-button {
+  background: #ffc107;
+  color: #212529;
+  border: none;
+  border-radius: 4px;
+  padding: 10px 16px;
+  cursor: pointer;
+  font-weight: bold;
+  transition: background 0.2s;
+  flex: 1;
+}
+
+.tts-pause-button:hover {
+  background: #e0a800;
+}
+
+.tts-stop-button {
+  background: #dc3545;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  padding: 10px 16px;
+  cursor: pointer;
+  font-weight: bold;
+  transition: background 0.2s;
+  flex: 1;
+}
+
+.tts-stop-button:hover {
+  background: #c82333;
+}
+
+.tts-pause-button:disabled,
+.tts-stop-button:disabled {
+  background: #6c757d;
+  cursor: not-allowed;
+}
+
+.tts-open-file-button {
+  background: #6f42c1;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  padding: 10px 16px;
+  cursor: pointer;
+  font-weight: bold;
+  transition: background 0.2s;
+  width: 100%;
+  margin-top: 8px;
+}
+
+.tts-open-file-button:hover {
+  background: #5a32a3;
+}
+
+.file-input-hidden {
+  display: none;
+}
+
+.cursor-marker {
+  position: absolute;
+  width: 2px;
+  height: 1.2em;
+  background-color: #007bff;
+  animation: blink 1s infinite;
+  pointer-events: none;
+  z-index: 10000;
+}
+
+@keyframes blink {
+  0%, 50% { opacity: 1; }
+  51%, 100% { opacity: 0; }
+}
+
+.cursor-highlight {
+  background-color: rgba(0, 123, 255, 0.1);
+}
 `;
 
 // Globale Variablen für Einstellungen
@@ -409,10 +680,16 @@ function sendSettingsToServer() {
 }
 
 function createTTSControlPanel() {
-  // CSS einfügen
+  // CSS einfügen (inklusive Cursor-Marker)
   const style = document.createElement("style");
   style.textContent = ttsControlCSS;
   document.head.appendChild(style);
+
+  // Cursor-Marker Element erstellen
+  cursorMarker = document.createElement("div");
+  cursorMarker.className = "cursor-marker";
+  cursorMarker.style.display = "none";
+  document.body.appendChild(cursorMarker);
 
   // Container erstellen
   const container = document.createElement("div");
@@ -437,6 +714,38 @@ function createTTSControlPanel() {
   playButton.title = "Play selected text or from cursor position";
   playButton.disabled = true;
 
+  // Control Buttons Container
+  const controlButtons = document.createElement("div");
+  controlButtons.className = "tts-control-buttons";
+
+  // Pause Button
+  const pauseButton = document.createElement("button");
+  pauseButton.className = "tts-pause-button";
+  pauseButton.textContent = "Pause";
+  pauseButton.disabled = true;
+
+  // Stop Button
+  const stopButton = document.createElement("button");
+  stopButton.className = "tts-stop-button";
+  stopButton.textContent = "Stop";
+  stopButton.disabled = true;
+
+  // Add buttons to container
+  controlButtons.appendChild(pauseButton);
+  controlButtons.appendChild(stopButton);
+
+  // Open File Button
+  const openFileButton = document.createElement("button");
+  openFileButton.className = "tts-open-file-button";
+  openFileButton.textContent = "Open eBook";
+  openFileButton.title = "Open a new EPUB file";
+
+  // Hidden file input
+  const fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.className = "file-input-hidden";
+  fileInput.accept = ".epub,.EPUB";
+
   // Speed Control
   const speedGroup = document.createElement("div");
   speedGroup.className = "tts-control-group";
@@ -459,8 +768,11 @@ function createTTSControlPanel() {
 
   // Elemente zusammenbauen
   controlMenu.appendChild(playButton);
+  controlMenu.appendChild(controlButtons);
   controlMenu.appendChild(speedGroup);
   controlMenu.appendChild(languageGroup);
+  controlMenu.appendChild(openFileButton);
+  controlMenu.appendChild(fileInput);
   container.appendChild(toggleButton);
   container.appendChild(controlMenu);
   document.body.appendChild(container);
@@ -470,10 +782,17 @@ function createTTSControlPanel() {
     e.stopPropagation();
     const isExpanded = toggleButton.classList.contains("expanded");
     if (isExpanded) {
-      toggleButton.classList.remove("expanded");
+      // Start closing animation
       controlMenu.classList.remove("expanded");
+      // Wait for animation to complete before hiding
+      setTimeout(() => {
+        toggleButton.classList.remove("expanded");
+      }, 300);
     } else {
+      // Show and animate in
       toggleButton.classList.add("expanded");
+      // Force reflow to ensure transition starts from initial state
+      void controlMenu.offsetWidth;
       controlMenu.classList.add("expanded");
     }
   });
@@ -484,8 +803,12 @@ function createTTSControlPanel() {
       !container.contains(e.target) &&
       toggleButton.classList.contains("expanded")
     ) {
-      toggleButton.classList.remove("expanded");
+      // Start closing animation
       controlMenu.classList.remove("expanded");
+      // Wait for animation to complete before hiding
+      setTimeout(() => {
+        toggleButton.classList.remove("expanded");
+      }, 300);
     }
   });
 
@@ -512,58 +835,45 @@ function createTTSControlPanel() {
 
   // Play Button
   playButton.addEventListener("click", () => {
-    if (currentSelection && currentSelection.length > 0) {
-      // Auswahl abspielen
-      read();
-    } else {
-      // Ab Cursor-Position spielen
-      readFromCursor();
-    }
-  });
-
-  // Play Button aktivieren/deaktivieren basierend auf Selection/Cursor
-  function updatePlayButtonState() {
     const sel = window.getSelection();
     const hasSelection = sel.toString().trim().length > 0;
 
-    // Check socket connection
-    const isConnected = socket && socket.readyState === WebSocket.OPEN;
-
-    if (!isConnected) {
-      playButton.textContent = "Play selection";
-      playButton.title = "Not connected to TTS server";
-      playButton.disabled = true;
-      return;
-    }
-
     if (hasSelection) {
-      playButton.textContent = "Play selection";
-      playButton.title = `Play selected text (${sel.toString().trim().length} chars)`;
-      playButton.disabled = false;
-    } else {
-      // Prüfe ob Cursor positioniert ist
-      const hasCursor =
-        sel.rangeCount > 0 && sel.getRangeAt(0).startContainer !== null;
-      if (hasCursor) {
-        playButton.textContent = "Play from cursor";
-        playButton.title = "Play from cursor position to end of paragraph";
-        playButton.disabled = false;
-      } else {
-        playButton.textContent = "Play selection";
-        playButton.title = "No text selected or cursor positioned";
-        playButton.disabled = true;
-      }
+      // Auswahl abspielen
+      read();
+    } else if (cursorPosition) {
+      // Ab Cursor-Position spielen - kontinuierlich bis zum Ende
+      startContinuousPlaybackFromCursor();
     }
-  }
+  });
+
+  // Pause Button
+  pauseButton.addEventListener("click", pausePlayback);
+
+  // Stop Button
+  stopButton.addEventListener("click", stopPlayback);
+
+  // Open File Button
+  openFileButton.addEventListener("click", () => {
+    fileInput.click();
+  });
+
+  // File Input Change
+  fileInput.addEventListener("change", (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      openEpubFile(file);
+    }
+  });
 
   // Initial state
-  updatePlayButtonState();
+  updatePlaybackButtons();
 
   // Selection ändert sich
-  document.addEventListener("selectionchange", updatePlayButtonState);
+  document.addEventListener("selectionchange", updatePlaybackButtons);
 
   // Click event to detect cursor position
-  document.addEventListener("click", updatePlayButtonState);
+  document.addEventListener("click", updatePlaybackButtons);
 
   return {
     container,
@@ -720,11 +1030,757 @@ function findTextFromCursor(originalRange) {
   return "";
 }
 
+// Funktion zum Setzen des Cursors an Klickposition
+function setCursorAtPosition(event) {
+  // Verhindere, dass Klicks auf das TTS-Control-Panel den Cursor setzen
+  const ttsPanel = document.querySelector(".tts-control-panel");
+  if (ttsPanel && ttsPanel.contains(event.target)) {
+    return;
+  }
+
+  // Entferne vorherigen Cursor-Highlight
+  const prevHighlight = document.querySelector(".cursor-highlight");
+  if (prevHighlight) {
+    prevHighlight.classList.remove("cursor-highlight");
+  }
+
+  // Verstecke Marker
+  if (cursorMarker) {
+    cursorMarker.style.display = "none";
+  }
+
+  // Finde das geklickte Text-Element
+  const viewer = document.getElementById("viewer");
+  if (!viewer) {
+    cursorPosition = null;
+    return;
+  }
+
+  // Prüfe, ob der Klick innerhalb des Viewers ist (oder in einem Kind-Element)
+  let clickInViewer = viewer.contains(event.target);
+  if (!clickInViewer) {
+    // Überprüfe, ob das Event-Target ein TextNode ist, dessen Parent im Viewer ist
+    let element = event.target;
+    while (element && element !== document.body) {
+      if (element === viewer) {
+        clickInViewer = true;
+        break;
+      }
+      element = element.parentElement;
+    }
+  }
+
+  if (!clickInViewer) {
+    cursorPosition = null;
+    return;
+  }
+
+  // Versuche, die genaue Textposition zu finden
+  const x = event.clientX;
+  const y = event.clientY;
+
+  // Verstecke temporär den Cursor-Marker, um Document.caretPositionFromPoint zu verwenden
+  if (document.caretPositionFromPoint) {
+    const caretPos = document.caretPositionFromPoint(x, y);
+    if (caretPos && caretPos.offsetNode) {
+      cursorPosition = {
+        node: caretPos.offsetNode,
+        offset: caretPos.offset,
+      };
+      showCursorMarker(caretPos.offsetNode, caretPos.offset);
+      highlightCursorNode(caretPos.offsetNode);
+      return;
+    }
+  }
+
+  // Fallback: caretRangeFromPoint (WebKit)
+  if (document.caretRangeFromPoint) {
+    const range = document.caretRangeFromPoint(x, y);
+    if (range && range.startContainer) {
+      cursorPosition = {
+        node: range.startContainer,
+        offset: range.startOffset,
+      };
+      showCursorMarker(range.startContainer, range.startOffset);
+      highlightCursorNode(range.startContainer);
+      return;
+    }
+  }
+
+  // Fallback: Versuche, das Text-Element zu finden
+  let target = event.target;
+  while (
+    target &&
+    target.nodeType !== Node.TEXT_NODE &&
+    target.childNodes.length > 0
+  ) {
+    target = target.childNodes[0];
+  }
+
+  if (target && target.nodeType === Node.TEXT_NODE) {
+    // Setze Cursor an den Anfang des Textknotens
+    cursorPosition = {
+      node: target,
+      offset: 0,
+    };
+    showCursorMarker(target, 0);
+    highlightCursorNode(target);
+  } else {
+    cursorPosition = null;
+  }
+}
+
+// Funktion zum Anzeigen des Cursor-Markers
+function showCursorMarker(node, offset) {
+  if (!cursorMarker) return;
+
+  const range = document.createRange();
+  try {
+    range.setStart(node, offset);
+    range.collapse(true);
+
+    const rect = range.getClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      // Fallback: Verwende das umgebende Element
+      const parentElement =
+        node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+      if (parentElement) {
+        const parentRect = parentElement.getBoundingClientRect();
+        cursorMarker.style.left = `${parentRect.left + window.scrollX}px`;
+        cursorMarker.style.top = `${parentRect.top + window.scrollY}px`;
+        cursorMarker.style.height = `${parentRect.height}px`;
+      }
+    } else {
+      cursorMarker.style.left = `${rect.left + window.scrollX}px`;
+      cursorMarker.style.top = `${rect.top + window.scrollY}px`;
+      cursorMarker.style.height = `${rect.height}px`;
+    }
+    cursorMarker.style.display = "block";
+  } catch (error) {
+    console.warn("Could not show cursor marker:", error);
+  }
+}
+
+// Hilfsfunktion zum Hervorheben des Textknotens mit Cursor
+function highlightCursorNode(node) {
+  // Entferne vorherigen Highlight
+  const prevHighlight = document.querySelector(".cursor-highlight");
+  if (prevHighlight) {
+    prevHighlight.classList.remove("cursor-highlight");
+  }
+
+  // Füge Highlight zum Parent-Element hinzu (für bessere Sichtbarkeit)
+  if (node.nodeType === Node.TEXT_NODE && node.parentElement) {
+    node.parentElement.classList.add("cursor-highlight");
+  }
+}
+
+// Funktion zum Aktualisieren der Cursor-Marker-Position bei Scroll oder Resize
+function updateCursorMarkerPosition() {
+  if (cursorPosition && cursorMarker && cursorMarker.style.display !== "none") {
+    showCursorMarker(cursorPosition.node, cursorPosition.offset);
+  }
+}
+
+// Start kontinuierliche Wiedergabe ab Cursor-Position
+function startContinuousPlaybackFromCursor() {
+  if (!cursorPosition) return;
+
+  // Finde alle verbleibenden Text ab Cursor-Position
+  const allText = extractAllTextFromCursor(
+    cursorPosition.node,
+    cursorPosition.offset,
+  );
+  if (allText && allText.length > 0) {
+    currentSelection = allText;
+    isPlaying = true;
+    isPaused = false;
+    playbackQueue = [];
+    currentPlaybackIndex = 0;
+    isContinuousPlayback = true; // Markiere als kontinuierliche Wiedergabe
+    currentPlaybackText = allText;
+    spokenTextLength = 0;
+
+    initAudio();
+    stopAudio(); // Lokal sofort stoppen
+    updateTTSSettings();
+
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(
+        JSON.stringify({
+          type: "STOP",
+        }),
+      );
+      socket.send(
+        JSON.stringify({
+          type: "SPEAK",
+          content: allText,
+          settings: ttsSettings,
+        }),
+      );
+      console.log(
+        "Continuous playback started from cursor, text length:",
+        allText.length,
+      );
+      updatePlaybackButtons();
+    }
+    return true;
+  }
+
+  return false;
+}
+
+// Extrahiert ALLEN Text ab Cursor-Position bis zum Ende des Dokuments
+function extractAllTextFromCursor(startNode, startOffset) {
+  let currentNode = startNode;
+  let currentOffset = startOffset;
+  let extractedText = "";
+
+  // Erste Portion: Text ab Cursor im aktuellen Knoten
+  if (currentNode.nodeType === Node.TEXT_NODE) {
+    const text = currentNode.textContent || "";
+    extractedText = text.substring(currentOffset);
+  }
+
+  // Gehe zum nächsten Knoten
+  let nextNode = getNextTextNode(currentNode);
+
+  // Sammle Text von allen folgenden Knoten
+  while (nextNode) {
+    if (nextNode.nodeType === Node.TEXT_NODE) {
+      extractedText += nextNode.textContent || "";
+    }
+    nextNode = getNextTextNode(nextNode);
+  }
+
+  return extractedText.trim();
+}
+
+// Hilfsfunktion: Finde nächsten Textknoten im Dokument
+function getNextTextNode(node) {
+  // Wenn es ein Geschwister gibt, durchsuche es und seine Kinder
+  if (node.nextSibling) {
+    return findFirstTextNodeInTree(node.nextSibling);
+  }
+
+  // Ansonsten gehe zum Parent und suche dessen nächstes Geschwister
+  let parent = node.parentNode;
+  while (parent && parent !== document.body) {
+    if (parent.nextSibling) {
+      return findFirstTextNodeInTree(parent.nextSibling);
+    }
+    parent = parent.parentNode;
+  }
+
+  return null;
+}
+
+// Funktion zum Öffnen eines EPUB-Files
+function openEpubFile(file) {
+  if (!file || !file.name.toLowerCase().endsWith(".epub")) {
+    alert("Please select a valid EPUB file");
+    return;
+  }
+
+  console.log("Opening EPUB file:", file.name);
+
+  // FileReader verwenden, um die Datei als ArrayBuffer zu lesen
+  const reader = new FileReader();
+
+  reader.onload = function (e) {
+    const arrayBuffer = e.target.result;
+    // Konvertiere ArrayBuffer zu Base64 für einfachere Übertragung
+    const bytes = new Uint8Array(arrayBuffer);
+    let binary = "";
+    for (let i = 0; i < bytes.byteLength; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    const base64 = btoa(binary);
+
+    // Sende an den Server über fetch
+    const openFileButton = document.querySelector(".tts-open-file-button");
+    if (openFileButton) {
+      openFileButton.textContent = "Loading...";
+      openFileButton.disabled = true;
+    }
+
+    fetch("/load-epub", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: file.name,
+        content: base64,
+      }),
+    })
+      .then((response) => response.json())
+      .then((data) => {
+        console.log("Server response:", data);
+        if (data.success) {
+          // Seite neu laden, um neues EPUB anzuzeigen
+          window.location.reload();
+        } else {
+          alert(`Error loading EPUB: ${data.filename}`);
+          if (openFileButton) {
+            openFileButton.textContent = "Open eBook";
+            openFileButton.disabled = false;
+          }
+        }
+      })
+      .catch((error) => {
+        console.error("Error loading EPUB:", error);
+        alert("Error loading EPUB file");
+        if (openFileButton) {
+          openFileButton.textContent = "Open eBook";
+          openFileButton.disabled = false;
+        }
+      });
+
+    console.log(`EPUB file "${file.name}" sent to server`);
+  };
+
+  reader.onerror = function (e) {
+    console.error("Error reading file:", e);
+    alert("Error reading EPUB file");
+
+    // Button zurücksetzen
+    const openFileButton = document.querySelector(".tts-open-file-button");
+    if (openFileButton) {
+      openFileButton.textContent = "Open eBook";
+      openFileButton.disabled = false;
+    }
+  };
+
+  reader.readAsArrayBuffer(file);
+}
+
+// Verbessere die Cursor-Positionierung bei Klick
+function setCursorAtPosition(event) {
+  // Verhindere, dass Klicks auf das TTS-Control-Panel den Cursor setzen
+  const ttsPanel = document.querySelector(".tts-control-panel");
+  if (ttsPanel && ttsPanel.contains(event.target)) {
+    return;
+  }
+
+  // Entferne vorherigen Cursor-Highlight
+  const prevHighlight = document.querySelector(".cursor-highlight");
+  if (prevHighlight) {
+    prevHighlight.classList.remove("cursor-highlight");
+  }
+
+  // Verstecke Marker
+  if (cursorMarker) {
+    cursorMarker.style.display = "none";
+  }
+
+  // Finde das geklickte Text-Element
+  const viewer = document.getElementById("viewer");
+  if (!viewer) {
+    cursorPosition = null;
+    return;
+  }
+
+  // Prüfe, ob der Klick innerhalb des Viewers ist
+  let clickInViewer = viewer.contains(event.target);
+  if (!clickInViewer) {
+    // Überprüfe, ob das Event-Target ein TextNode ist, dessen Parent im Viewer ist
+    let element = event.target;
+    while (element && element !== document.body) {
+      if (element === viewer) {
+        clickInViewer = true;
+        break;
+      }
+      element = element.parentElement;
+    }
+  }
+
+  if (!clickInViewer) {
+    cursorPosition = null;
+    return;
+  }
+
+  // Versuche, die genaue Textposition zu finden
+  const x = event.clientX;
+  const y = event.clientY;
+
+  // Erste Methode: caretPositionFromPoint (Firefox)
+  if (document.caretPositionFromPoint) {
+    const caretPos = document.caretPositionFromPoint(x, y);
+    if (caretPos && caretPos.offsetNode) {
+      cursorPosition = {
+        node: caretPos.offsetNode,
+        offset: caretPos.offset,
+      };
+      showCursorMarker(caretPos.offsetNode, caretPos.offset);
+      highlightCursorNode(caretPos.offsetNode);
+      updatePlaybackButtons();
+      return;
+    }
+  }
+
+  // Zweite Methode: caretRangeFromPoint (Chrome, Safari)
+  if (document.caretRangeFromPoint) {
+    const range = document.caretRangeFromPoint(x, y);
+    if (range && range.startContainer) {
+      cursorPosition = {
+        node: range.startContainer,
+        offset: range.startOffset,
+      };
+      showCursorMarker(range.startContainer, range.startOffset);
+      highlightCursorNode(range.startContainer);
+      updatePlaybackButtons();
+      return;
+    }
+  }
+
+  // Fallback: Versuche, das Text-Element zu finden
+  let target = event.target;
+
+  // Gehe zum tiefsten Element am Klickpunkt
+  const elementsAtPoint = document.elementsFromPoint(x, y);
+  for (const element of elementsAtPoint) {
+    if (viewer.contains(element)) {
+      target = element;
+      break;
+    }
+  }
+
+  // Finde den nächstgelegenen Textknoten
+  let textNode = findNearestTextNode(target);
+  if (textNode && textNode.nodeType === Node.TEXT_NODE) {
+    // Verwende verbesserte Offset-Schätzung
+    const offset = estimateOffsetInTextNode(textNode, x, y);
+
+    cursorPosition = {
+      node: textNode,
+      offset: offset,
+    };
+    showCursorMarker(textNode, offset);
+    highlightCursorNode(textNode);
+    updatePlaybackButtons();
+  } else {
+    cursorPosition = null;
+  }
+}
+
+// Hilfsfunktion: Finde den nächstgelegenen Textknoten
+function findNearestTextNode(element) {
+  if (!element) return null;
+
+  // Wenn es selbst ein Textknoten ist
+  if (element.nodeType === Node.TEXT_NODE) {
+    return element;
+  }
+
+  // Wenn es ein Element mit Textinhalt ist
+  if (element.nodeType === Node.ELEMENT_NODE) {
+    // Suche nach Textknoten in den Kindern
+    const walker = document.createTreeWalker(
+      element,
+      NodeFilter.SHOW_TEXT,
+      null,
+    );
+
+    const textNodes = [];
+    let node;
+    while ((node = walker.nextNode())) {
+      textNodes.push(node);
+    }
+
+    if (textNodes.length > 0) {
+      // Rücke den ersten Textknoten
+      return textNodes[0];
+    }
+  }
+
+  // Versuche, den Parent zu durchsuchen
+  if (element.parentElement) {
+    return findNearestTextNode(element.parentElement);
+  }
+
+  return null;
+}
+
+// Genauere Offset-Schätzung in einem Textknoten basierend auf Klickposition
+function estimateOffsetInTextNode(textNode, clickX, clickY) {
+  if (!textNode || textNode.nodeType !== Node.TEXT_NODE) {
+    return 0;
+  }
+
+  const parentElement = textNode.parentElement;
+  if (!parentElement) {
+    return 0;
+  }
+
+  // Erstelle einen temporären Range, um Zeichenbreiten zu messen
+  const range = document.createRange();
+  const text = textNode.textContent || "";
+
+  // Wenn der Text leer ist, Offset 0
+  if (text.length === 0) {
+    return 0;
+  }
+
+  // Versuche, die beste Übereinstimmung durch binäre Suche zu finden
+  let low = 0;
+  let high = text.length;
+  let bestOffset = 0;
+  let minDistance = Infinity;
+
+  // Führe binäre Suche durch, um den nächstgelegenen Offset zu finden
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+
+    // Setze Range auf diese Position
+    range.setStart(textNode, mid);
+    range.collapse(true);
+
+    const rect = range.getClientRect();
+
+    if (rect.width === 0 && rect.height === 0) {
+      // Fallback: Schätze basierend auf Zeichenposition
+      const approxChars = Math.floor(
+        (clickX - parentElement.getBoundingClientRect().left) / 8,
+      );
+      return Math.max(0, Math.min(text.length, approxChars));
+    }
+
+    // Berechne Entfernung von Klickposition zur Mitte des Zeichens
+    const charCenterX = rect.left + rect.width / 2;
+    const charCenterY = rect.top + rect.height / 2;
+    const distance = Math.sqrt(
+      Math.pow(clickX - charCenterX, 2) + Math.pow(clickY - charCenterY, 2),
+    );
+
+    if (distance < minDistance) {
+      minDistance = distance;
+      bestOffset = mid;
+    }
+
+    // Entscheide, in welche Richtung zu suchen ist
+    if (charCenterX < clickX) {
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+
+  return bestOffset;
+}
+
+// Finde ersten Textknoten in einem Baum (inklusive Kinder)
+function findFirstTextNodeInTree(node) {
+  if (!node) return null;
+
+  if (node.nodeType === Node.TEXT_NODE) {
+    return node;
+  }
+
+  // Durchsuche Kinder rekursiv
+  for (let i = 0; i < node.childNodes.length; i++) {
+    const child = node.childNodes[i];
+    const textNode = findFirstTextNodeInTree(child);
+    if (textNode) {
+      return textNode;
+    }
+  }
+
+  return null;
+}
+
+// Erweiterte readFromCursor Funktion, die cursorPosition verwendet
+function readFromCursorEnhanced() {
+  if (cursorPosition) {
+    // Versuche, intelligenten Text ab Cursor zu extrahieren
+    const text = extractTextFromCursor(
+      cursorPosition.node,
+      cursorPosition.offset,
+    );
+    if (text && text.length > 0) {
+      currentSelection = text;
+      // Erstelle einen Range für den extrahierten Text
+      const range = findRangeForText(
+        cursorPosition.node,
+        cursorPosition.offset,
+        text,
+      );
+      if (range) {
+        currentRange = range.cloneRange();
+      }
+      read();
+      return true;
+    }
+  }
+
+  // Fallback zur ursprünglichen Methode
+  return readFromCursor();
+}
+
+function extractTextFromCursor(startNode, startOffset) {
+  let currentNode = startNode;
+  let currentOffset = startOffset;
+  let extractedText = "";
+
+  // Funktion, um Text von aktueller Position bis zum Ende des Knotens zu holen
+  function getTextFromCurrentPosition() {
+    if (currentNode.nodeType === Node.TEXT_NODE) {
+      const text = currentNode.textContent || "";
+      return text.substring(currentOffset);
+    }
+    return "";
+  }
+
+  // Funktion, um zum nächsten Textknoten zu gehen
+  function moveToNextTextNode() {
+    // Versuche, zum nächsten Geschwister-Textknoten zu gehen
+    let node = currentNode;
+    while (node) {
+      if (node.nextSibling) {
+        node = node.nextSibling;
+        if (node.nodeType === Node.TEXT_NODE) {
+          currentNode = node;
+          currentOffset = 0;
+          return true;
+        } else if (node.childNodes.length > 0) {
+          // Gehe zum ersten Kind-Textknoten
+          const textNode = findFirstTextNode(node);
+          if (textNode) {
+            currentNode = textNode;
+            currentOffset = 0;
+            return true;
+          }
+        }
+      } else {
+        // Gehe zum Eltern-Element und versuche das nächste Geschwister
+        node = node.parentElement;
+        if (!node) break;
+      }
+    }
+    return false;
+  }
+
+  // Finde ersten Textknoten in einem Element
+  function findFirstTextNode(element) {
+    const walker = document.createTreeWalker(
+      element,
+      NodeFilter.SHOW_TEXT,
+      null,
+    );
+    return walker.nextNode();
+  }
+
+  // Bestimme, ob wir in einem Block-Element sind (Paragraph, Div, etc.)
+  function isBlockElement(element) {
+    if (!element || element.nodeType !== Node.ELEMENT_NODE) return false;
+    const blockTags = [
+      "P",
+      "DIV",
+      "SECTION",
+      "ARTICLE",
+      "LI",
+      "TD",
+      "BLOCKQUOTE",
+      "H1",
+      "H2",
+      "H3",
+      "H4",
+      "H5",
+      "H6",
+    ];
+    return blockTags.includes(element.tagName);
+  }
+
+  // Sammle Text, bis wir ein Block-Ende erreichen oder genug Text haben
+  const maxChars = 5000; // Maximale Zeichen für eine Leseeinheit
+  let charCount = 0;
+  let foundParagraphEnd = false;
+
+  while (charCount < maxChars && !foundParagraphEnd) {
+    // Text von aktueller Position holen
+    const chunk = getTextFromCurrentPosition();
+    if (chunk) {
+      extractedText += chunk;
+      charCount += chunk.length;
+    }
+
+    // Prüfe, ob wir am Ende eines Blocks sind
+    const parentElement = currentNode.parentElement;
+    if (parentElement && isBlockElement(parentElement)) {
+      // Wenn wir am Ende des Textknotens sind und das nächste Geschwister nicht existiert,
+      // sind wir am Ende des Blocks
+      if (currentOffset >= (currentNode.textContent?.length || 0)) {
+        const nextSibling =
+          currentNode.nextSibling || parentElement.nextSibling;
+        if (!nextSibling) {
+          foundParagraphEnd = true;
+        }
+      }
+    }
+
+    // Wenn wir noch nicht am Ende sind, gehe zum nächsten Textknoten
+    if (!foundParagraphEnd && charCount < maxChars) {
+      if (!moveToNextTextNode()) {
+        break;
+      }
+    }
+  }
+
+  // Trimme den Text und suche nach einem guten Satzende
+  extractedText = extractedText.trim();
+
+  // Versuche, bis zum nächsten Satzende zu finden
+  const sentenceEndMatch = extractedText.match(/^[^.?!]*[.?!]/);
+  if (sentenceEndMatch) {
+    return sentenceEndMatch[0];
+  }
+
+  // Wenn kein Satzende gefunden, nimm die ersten 2000 Zeichen oder alles
+  if (extractedText.length > 2000) {
+    return extractedText.substring(0, 2000);
+  }
+
+  return extractedText;
+}
+
+function findRangeForText(startNode, startOffset, text) {
+  try {
+    const range = document.createRange();
+    range.setStart(startNode, startOffset);
+
+    // Einfache Implementierung: Suche nach dem Text im Dokument
+    // In einer vollständigen Implementierung würden wir den tatsächlichen Endpunkt finden
+    const viewer = document.getElementById("viewer");
+    if (!viewer) return null;
+
+    // Temporäre Lösung: Setze Ende auf Start + Textlänge im selben Knoten
+    if (startNode.nodeType === Node.TEXT_NODE) {
+      const textContent = startNode.textContent || "";
+      const textFromOffset = textContent.substring(startOffset);
+      if (textFromOffset.startsWith(text)) {
+        range.setEnd(startNode, startOffset + text.length);
+        return range;
+      }
+    }
+
+    return null;
+  } catch (error) {
+    console.error("Error finding range for text:", error);
+    return null;
+  }
+}
+
 // Control Panel erstellen, wenn DOM geladen ist
 if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", () => {
     createTTSControlPanel();
+    // Event Listener für Scroll und Resize hinzufügen
+    window.addEventListener("scroll", updateCursorMarkerPosition);
+    window.addEventListener("resize", updateCursorMarkerPosition);
   });
 } else {
   createTTSControlPanel();
+  // Event Listener für Scroll und Resize hinzufügen
+  window.addEventListener("scroll", updateCursorMarkerPosition);
+  window.addEventListener("resize", updateCursorMarkerPosition);
 }

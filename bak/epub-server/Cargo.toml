@@ -1,0 +1,23 @@
+[package]
+name = "epub-server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = { version="0.8.8", features = ["ws"] }
+epub = "2.1.5"
+lol_html = "2.7.1"
+mime_guess = "2.0.5"
+regex = "1.12.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.149"
+tokio = { version = "1.49.0", features = ["full"] }
+zip = "7.0.0"
+
+anyhow = "1.0.100"
+byteorder = "1.4"
+ort = { version = "2.0.0-rc.10", features = ["ndarray", "half"] }
+ndarray = "0.17.2" # KEINE Features hier!
+half = "2.6.0"
+lazy_static = "1.4"
+futures-util = "0.3.31"

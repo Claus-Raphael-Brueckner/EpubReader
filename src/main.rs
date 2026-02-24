@@ -1,0 +1,231 @@
+#![allow(clippy::collapsible_if)]
+
+use epub::doc::EpubDoc;
+
+use serde::Deserialize;
+
+use axum::{
+    extract::{Query, State},
+    response::{IntoResponse,Response},
+    routing::get,
+    http::{header, StatusCode},
+    Router,
+};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use std::io::Cursor;
+
+use axum::extract::ws::{WebSocketUpgrade, WebSocket, Message};
+
+mod tts_engine;
+mod tts_worker;
+mod tts_utils;
+mod tts_document_parsing;
+
+
+use crate::tts_worker::TtsSettings;
+use crate::tts_utils::{split_into_sentences,split_text_for_streaming};
+use crate::tts_document_parsing::get_xhtml;
+
+#[derive(Deserialize)]
+struct ResourceQuery {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
+enum IpcCommand {
+    Speak { content: String },
+    AddText { content: String },    // Dynamisches Nachlegen
+    Stop,                           // Sofortiger Abbruch
+    UpdateSettings { settings: TtsSettings },
+}
+
+
+use crate::tts_worker::TtsModule;
+struct AppState {
+    // Mutex ist nötig, da EpubDoc nicht Thread-sicher ist
+    doc: Mutex<EpubDoc<Cursor<Vec<u8>>>>,
+    epub_path: String,
+    tts: TtsModule,
+    audio_broadcast_tx: tokio::sync::broadcast::Sender<Vec<i16>>,
+}
+
+
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let file_name = "ebook.epub";
+
+    // 1. Audio-Infrastruktur aufbauen
+    let (audio_tx, mut audio_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<i16>>();
+    let (bcast_tx, _) = tokio::sync::broadcast::channel::<Vec<i16>>(32);
+    let tts_module = TtsModule::new(audio_tx);
+    let bcast_tx_clone = bcast_tx.clone();
+
+    // Relais-Task: Verteilt Audio vom Worker an alle verbundenen WebSockets
+    tokio::spawn(async move {
+        while let Some(samples) = audio_rx.recv().await {
+            let _ = bcast_tx_clone.send(samples);
+        }
+    });
+
+    // 2. EPUB Dokument für den State laden
+    let data = std::fs::read(file_name).expect("EPUB Datei nicht gefunden");
+    let doc = EpubDoc::from_reader(Cursor::new(data)).expect("Fehler beim Parsen");
+    
+    let shared_state = Arc::new(AppState {
+        doc: Mutex::new(doc),
+        epub_path: String::from(file_name),
+        tts: tts_module,
+        audio_broadcast_tx: bcast_tx,
+    });
+
+    // 3. Router-Konfiguration
+    let app = Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/resource", get(handle_resource))
+        .with_state(shared_state);
+
+    // 4. Server-Start auf festem Port
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:63533").await.unwrap();
+    println!("Server bereit: http://127.0.0.1:63533/resource?path=reader.html");
+
+    axum::serve(listener, app).await.unwrap();
+
+    Ok(())
+}
+
+async fn handle_resource(
+    Query(params): Query<ResourceQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if params.path == "reader.html" {
+        // Wir nutzen den Pfad aus dem State
+        match get_xhtml(&state.epub_path) {
+            Ok(html_content) => {
+                return (
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    html_content,
+                ).into_response();
+            }
+            Err(e) => {
+                eprintln!("Fehler in get_xhtml: {}", e);
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
+    }
+
+    // Sperre den Mutex, um auf das EpubDoc zuzugreifen
+    let mut doc = state.doc.lock().await;
+
+    // Wir nutzen get_resource_by_path, um die Bytes direkt zu laden
+    match doc.get_resource_by_path(&params.path) {
+        Some(bytes) => {
+            // Bestimme den MIME-Type anhand der Dateiendung im Pfad
+            let mime = mime_guess::from_path(&params.path).first_or_octet_stream();
+
+            // Baue die Response mit korrektem Header
+            Response::builder()
+                .header(header::CONTENT_TYPE, mime.to_string())
+                // Cache-Control ist sinnvoll, damit der Browser Bilder nicht jedes Mal neu lädt
+                .header(header::CACHE_CONTROL, "max-age=3600") 
+                .body(axum::body::Body::from(bytes))
+                .unwrap()
+        }
+        None => {
+            // Falls der Pfad im EPUB nicht existiert
+            eprintln!("Ressource nicht gefunden: {}", params.path);
+            StatusCode::NOT_FOUND.into_response()
+        }
+    }
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(|socket| handle_socket(socket,state))
+}
+
+use futures_util::{sink::SinkExt, stream::StreamExt}; // Nötig für split() und Senden/Empfangen
+
+async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
+    println!("WebView ist verbunden!");
+
+    // 1. Den WebSocket in einen Sender und einen Empfänger aufteilen
+    let (mut ws_sender, mut ws_receiver) = socket.split();
+
+    // 2. Den globalen Audio-Kanal abonnieren
+    let mut audio_rx = state.audio_broadcast_tx.subscribe();
+
+    // --- TASK 1: Audio-Samples an den Client senden ---
+    let mut send_task = tokio::spawn(async move {
+        while let Ok(audio_samples) = audio_rx.recv().await {
+            // Konvertiere Vec<i16> zu Vec<u8> (Little Endian Byte-Reihenfolge)
+            // Jedes i16 belegt 2 Bytes.
+            let mut byte_buffer = Vec::with_capacity(audio_samples.len() * 2);
+            for sample in audio_samples {
+                byte_buffer.extend_from_slice(&sample.to_le_bytes());
+            }
+
+            // Versende das binäre Paket über den WebSocket
+            if let Err(e) = ws_sender.send(Message::Binary(byte_buffer.into())).await {
+                eprintln!("Fehler beim Senden von Audio: {}", e);
+                break;
+            }
+        }
+    });
+
+    // --- TASK 2: Befehle vom Client empfangen ---
+    let state_for_recv = state.clone();
+    let mut recv_task = tokio::spawn(async move {
+        while let Some(Ok(msg)) = ws_receiver.next().await {
+            if let Message::Text(text) = msg {
+                if let Ok(cmd) = serde_json::from_str::<IpcCommand>(&text) {
+                    match cmd {
+                        IpcCommand::Speak { content } => {
+                            let settings = TtsSettings {
+                                voice: "en-us".to_string(),
+                                speed: 1.0,
+                                style_index: 0,
+                            };
+                            // Den TTS-Vorgang anstoßen
+                            state_for_recv.tts.speak(content, settings);
+                        },
+                        IpcCommand::AddText { content } => {
+                            let sentences = split_into_sentences(&content);
+                            for sentence in sentences {
+                                // Hier schieben wir es später in die Queue des TtsModules
+                                state_for_recv.tts.enqueue(sentence); 
+                            }
+                        },
+                        IpcCommand::Stop => {
+                            state_for_recv.tts.stop();
+                        },
+                        IpcCommand::UpdateSettings { settings: _s } => {
+
+                        },
+                    }
+                }
+            }
+        }
+    });
+
+    // 3. Warten, bis einer der beiden Tasks beendet wird (z.B. durch Verbindungsabbruch)
+    tokio::select! {
+        _ = (&mut send_task) => {
+            println!("Audio-Send-Task beendet.");
+            recv_task.abort();
+        },
+        _ = (&mut recv_task) => {
+            println!("Nachrichten-Empfangs-Task beendet.");
+            send_task.abort();
+        },
+    }
+
+    println!("WebView Verbindung geschlossen.");
+}
+
+
+

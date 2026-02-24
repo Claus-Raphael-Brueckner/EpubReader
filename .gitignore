@@ -1,0 +1,23 @@
+# Gradle Dateien
+.gradle/
+build/
+*/build/
+
+target/
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+*.iws
+.project
+.settings/
+local.properties
+
+# Betriebssystem-spezifisch
+.DS_Store
+Thumbs.db
+
+# MediaPipe Task-Dateien (optional, falls du sie nicht im Git haben willst)
+# *.task
+
+models/

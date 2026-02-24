@@ -1,0 +1,9 @@
+#custom-menu {
+  background: white;
+  border: 1px solid #ccc;
+  box-shadow: 2px 2px 5px rgba(0,0,0,0.2);
+  border-radius: 4px;
+}
+#custom-menu ul { list-style: none; padding: 5px 0; margin: 0; }
+#custom-menu li { padding: 8px 15px; cursor: pointer; }
+#custom-menu li:hover { background: #eee; }

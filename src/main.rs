@@ -3,7 +3,6 @@
 use epub::doc::EpubDoc;
 
 use serde::{Deserialize, Serialize};
-use std::fs;
 
 use axum::{
     Router,
@@ -59,9 +58,8 @@ struct LoadEpubRequest {
 
 use crate::tts_worker::TtsModule;
 struct AppState {
-    // Mutex ist nötig, da EpubDoc nicht Thread-sicher ist
     doc: Mutex<EpubDoc<Cursor<Vec<u8>>>>,
-    epub_path: Mutex<String>,
+    epub_bytes: Mutex<Vec<u8>>,
     tts: TtsModule,
     audio_broadcast_tx: tokio::sync::broadcast::Sender<BroadcastMessage>,
 }
@@ -85,11 +83,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 2. EPUB Dokument für den State laden
     let data = std::fs::read(file_name).expect("EPUB Datei nicht gefunden");
-    let doc = EpubDoc::from_reader(Cursor::new(data)).expect("Fehler beim Parsen");
+    let doc = EpubDoc::from_reader(Cursor::new(data.clone())).expect("Fehler beim Parsen");
 
     let shared_state = Arc::new(AppState {
         doc: Mutex::new(doc),
-        epub_path: Mutex::new(String::from(file_name)),
+        epub_bytes: Mutex::new(data),
         tts: tts_module,
         audio_broadcast_tx: bcast_tx,
     });
@@ -117,9 +115,8 @@ async fn handle_resource(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     if params.path == "reader.html" {
-        // Wir nutzen den Pfad aus dem State
-        let epub_path = state.epub_path.lock().await;
-        match get_xhtml(&epub_path) {
+        let epub_bytes = state.epub_bytes.lock().await;
+        match get_xhtml(&epub_bytes) {
             Ok(html_content) => {
                 return (
                     [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -171,96 +168,34 @@ async fn load_epub_handler(
 ) -> impl IntoResponse {
     println!("Loading EPUB: {}", request.filename);
 
-    // Decode base64 content
     let epub_bytes = match base64::engine::general_purpose::STANDARD.decode(&request.content) {
         Ok(bytes) => bytes,
         Err(e) => {
             eprintln!("Failed to decode base64 EPUB content: {}", e);
             return (
                 StatusCode::BAD_REQUEST,
-                Json(LoadEpubResponse {
-                    success: false,
-                    filename: request.filename,
-                }),
+                Json(LoadEpubResponse { success: false, filename: request.filename }),
             )
                 .into_response();
         }
     };
 
-    // Create temporary file path
-    let temp_filename = format!(
-        "temp_{}.epub",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
-
-    // Write EPUB to temporary file
-    if let Err(e) = fs::write(&temp_filename, &epub_bytes) {
-        eprintln!("Failed to write EPUB file: {}", e);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(LoadEpubResponse {
-                success: false,
-                filename: request.filename,
-            }),
-        )
-            .into_response();
-    }
-
-    // Try to load the EPUB
-    let doc_result = EpubDoc::from_reader(Cursor::new(epub_bytes));
-
-    match doc_result {
+    match EpubDoc::from_reader(Cursor::new(epub_bytes.clone())) {
         Ok(doc) => {
-            // Clean up old temporary file if it exists
-            {
-                let old_epub_path = state.epub_path.lock().await;
-                if old_epub_path.starts_with("temp_") && old_epub_path.ends_with(".epub") {
-                    if let Err(e) = fs::remove_file(&*old_epub_path) {
-                        eprintln!(
-                            "Warning: Failed to remove old temp file {}: {}",
-                            old_epub_path, e
-                        );
-                    } else {
-                        println!("Removed old temporary file: {}", old_epub_path);
-                    }
-                }
-            }
-
-            // Update the application state
-            let mut state_doc = state.doc.lock().await;
-            *state_doc = doc;
-            drop(state_doc); // Release lock
-
-            // Update EPUB path in state
-            let mut epub_path = state.epub_path.lock().await;
-            *epub_path = temp_filename.clone();
-            drop(epub_path);
-
+            *state.doc.lock().await = doc;
+            *state.epub_bytes.lock().await = epub_bytes;
             println!("Successfully loaded EPUB: {}", request.filename);
-
             (
                 StatusCode::OK,
-                Json(LoadEpubResponse {
-                    success: true,
-                    filename: request.filename,
-                }),
+                Json(LoadEpubResponse { success: true, filename: request.filename }),
             )
                 .into_response()
         }
         Err(e) => {
             eprintln!("Failed to parse EPUB: {}", e);
-            // Clean up temporary file
-            let _ = fs::remove_file(&temp_filename);
-
             (
                 StatusCode::BAD_REQUEST,
-                Json(LoadEpubResponse {
-                    success: false,
-                    filename: request.filename,
-                }),
+                Json(LoadEpubResponse { success: false, filename: request.filename }),
             )
                 .into_response()
         }

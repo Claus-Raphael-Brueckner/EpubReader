@@ -3,13 +3,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::path::{Path, PathBuf, Component};
 use epub::doc::EpubDoc;
-use std::io::BufReader;
-use std::fs::File;
+use std::io::Cursor;
 use regex::Regex;
 
-pub fn get_xhtml(file_name: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let file = File::open(file_name)?;
-    let mut doc = EpubDoc::from_reader(BufReader::new(file))?;
+pub fn get_xhtml(epub_bytes: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
+    let mut doc = EpubDoc::from_reader(Cursor::new(epub_bytes))?;
     
     let script = include_str!("script.js");
     let stylesheet = include_str!("stylesheet.css");

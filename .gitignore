@@ -17,7 +17,6 @@ local.properties
 .DS_Store
 Thumbs.db
 
-# MediaPipe Task-Dateien (optional, falls du sie nicht im Git haben willst)
 # *.task
 
 models/

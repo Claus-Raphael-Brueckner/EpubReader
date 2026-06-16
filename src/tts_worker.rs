@@ -145,17 +145,6 @@ impl TtsModule {
                     if !text.trim().is_empty() {
                         let chunk_session = current_session_id;
 
-                        let metadata = types::BroadcastMessage::TextChunk {
-                            session_id: chunk_session,
-                            chunk_index: chunk_counter,
-                            start_offset: start,
-                            end_offset: end,
-                            text: text.clone(),
-                            total_length: Some(current_total_length),
-                        };
-                        let _ = audio_tx.send(metadata);
-                        chunk_counter += 1;
-
                         let model = match current_settings.language.as_str() {
                             "de" => &mut model_de,
                             _    => &mut model_en,
@@ -169,9 +158,20 @@ impl TtsModule {
                             &mut current_settings, &mut current_style_vec,
                         );
 
-                        // Discard audio if a newer session superseded this one.
+                        // Send TextChunk + Audio together, and only if synthesis succeeded
+                        // and the session is still current. This guarantees 1:1 pairing so
+                        // the client's metadata queue never drifts out of sync.
                         if chunk_session == current_session_id {
                             if let Some(data) = audio {
+                                let _ = audio_tx.send(types::BroadcastMessage::TextChunk {
+                                    session_id: chunk_session,
+                                    chunk_index: chunk_counter,
+                                    start_offset: start,
+                                    end_offset: end,
+                                    text: text.clone(),
+                                    total_length: Some(current_total_length),
+                                });
+                                chunk_counter += 1;
                                 let _ = audio_tx.send(types::BroadcastMessage::Audio { data });
                             }
                         }

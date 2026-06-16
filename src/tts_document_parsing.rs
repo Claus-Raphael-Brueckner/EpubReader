@@ -115,6 +115,9 @@ pub fn get_xhtml(epub_bytes: &[u8]) -> Result<String, Box<dyn std::error::Error>
 }
 
 fn transform_to_shadow_component(xhtml: &str, css_content: &str, index: &str, current_xhtml_path: &str) -> String {
+    let re_preamble = Regex::new(r"(?si)<\?xml.*?\?>|<!DOCTYPE[^>]*>").unwrap();
+    let xhtml_clean = re_preamble.replace_all(xhtml, "");
+    let xhtml = xhtml_clean.as_ref();
     let id = format!("chapter-scope-{}", index);
     let body_classes = Rc::new(RefCell::new(String::new()));
     let body_content = Rc::new(RefCell::new(Vec::new()));

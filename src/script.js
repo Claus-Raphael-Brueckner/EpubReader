@@ -19,6 +19,7 @@ let isContinuous    = false;
 let continuousText  = "";
 let spokenLength    = 0;
 let resumeOffset    = 0;
+let highlightSearchOffset = 0; // position in flat DOM text to start next search from
 
 let currentHighlight = null;
 let currentSelection = "";
@@ -114,6 +115,9 @@ function scheduleEndCheck() {
 }
 
 function onPlaybackEnded() {
+  clearTimeout(endCheckTimer);
+  highlightTimers.forEach(t => clearTimeout(t));
+  highlightTimers = [];
   isPlaying = isPaused = isContinuous = waitingForFirstChunk = false;
   continuousText = "";
   spokenLength = resumeOffset = 0;
@@ -131,6 +135,7 @@ function stopAudio() {
   metadataQueue = [];
   nextStartTime = 0;
   waitingForFirstChunk = false;
+  highlightSearchOffset = 0;
   removeHighlight();
 }
 
@@ -217,23 +222,61 @@ function highlight(text) {
   if (!text?.trim()) return;
   const viewer = document.getElementById("viewer");
   if (!viewer) return;
+
+  // Build a flat text map across ALL text nodes so we can find text that
+  // spans inline elements (em, strong, span, …) which live in separate nodes.
   const walker = document.createTreeWalker(viewer, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  let fullText = "";
   while (walker.nextNode()) {
-    const node = walker.currentNode;
-    const idx = node.textContent.indexOf(text);
-    if (idx === -1) continue;
-    const range = document.createRange();
-    range.setStart(node, idx);
-    range.setEnd(node, idx + text.length);
+    nodes.push({ node: walker.currentNode, start: fullText.length });
+    fullText += walker.currentNode.textContent;
+  }
+
+  // Search from the last highlight position to avoid matching earlier duplicates.
+  let idx = fullText.indexOf(text, highlightSearchOffset);
+  if (idx === -1) idx = fullText.indexOf(text); // wrap-around fallback
+  if (idx === -1) return;
+  highlightSearchOffset = idx + text.length;
+
+  const end = idx + text.length;
+  let startNode, startOffset, endNode, endOffset;
+  for (const { node, start } of nodes) {
+    const nodeEnd = start + node.textContent.length;
+    if (!startNode && idx < nodeEnd) { startNode = node; startOffset = idx - start; }
+    if (startNode && end <= nodeEnd) { endNode   = node; endOffset   = end - start; break; }
+  }
+  if (!startNode || !endNode) return;
+
+  const range = document.createRange();
+  range.setStart(startNode, startOffset);
+  range.setEnd(endNode, endOffset);
+
+  // CSS Custom Highlight API: zero DOM modification, works across element boundaries.
+  // window.CSS is used to avoid conflict with the local CSS template-literal variable.
+  if (window.CSS?.highlights) {
+    window.CSS.highlights.set("tts-active", new Highlight(range));
+    try {
+      const rect = range.getBoundingClientRect();
+      if (rect.top < 0 || rect.bottom > window.innerHeight)
+        startNode.parentElement?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (_) {}
+    return;
+  }
+
+  // Fallback for browsers without CSS Custom Highlight API.
+  try {
     currentHighlight = document.createElement("span");
     currentHighlight.className = "tts-highlight";
     range.surroundContents(currentHighlight);
     currentHighlight.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    break;
+  } catch (_) {
+    currentHighlight = null;
   }
 }
 
 function removeHighlight() {
+  if (window.CSS?.highlights) window.CSS.highlights.delete("tts-active");
   if (!currentHighlight?.parentNode) { currentHighlight = null; return; }
   const parent = currentHighlight.parentNode;
   while (currentHighlight.firstChild) parent.insertBefore(currentHighlight.firstChild, currentHighlight);
@@ -383,6 +426,7 @@ const CSS = `
 .tts-open-btn:hover { background: #5a32a3; }
 .tts-group select, .tts-group input[type=range] { width: 100%; }
 .tts-highlight { background: rgba(255, 200, 0, 0.4); border-radius: 2px; }
+::highlight(tts-active) { background-color: rgba(255, 200, 0, 0.4); }
 .cursor-marker {
   position: absolute; width: 2px; height: 1.2em;
   background: #007bff; animation: tts-blink 1s infinite;

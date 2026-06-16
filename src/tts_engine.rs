@@ -1,7 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::collections::HashMap;
 use std::fs::File;
-use std::process::Command; 
+use std::io::{Seek, SeekFrom};
+use std::process::Command;
 use anyhow::{Result, anyhow};
 use ndarray::{Array1, Array2, ArrayD, s};
 use byteorder::{LittleEndian, ReadBytesExt};
@@ -16,20 +17,14 @@ use ort::{
     Error as OrtError,
 };
 
-//#[macro_use]
-//extern crate lazy_static; 
 use lazy_static::lazy_static;
 
-// --- STATISCHE KONSTANTEN FÜR KOKORO ---
-const MODEL_DIR: &str = "models/kokoro-tts";
-const MODEL_FILE: &str = "model.onnx";
-//const DEFAULT_STYLE_FILE: &str = "am_michael.bin"; // Standard-Style
-//const DEFAULT_ESPEAK_VOICE: &str = "en-us";      // Standard-eSpeak-Sprache (z.B. Deutsch: de)
-//const DEFAULT_SPEED_FACTOR: f32 = 1.0;
-//const SAMPLE_RATE: u32 = 24000;
 const STYLE_DIMENSION: usize = 256;
-const NUM_STYLES: usize = 512;
-// ----------------------------------------
+
+pub enum ModelVariant {
+    English,
+    German,
+}
 
 
 /// Führt espeak mit den Flags "-q --ipa" und der gewählten Stimme aus.
@@ -144,72 +139,57 @@ pub fn ipa_to_vec(ipa_sequence: &str) -> Result<Vec<i64>> {
 // --- STYLE-LADER ---
 
 pub fn load_style_vector<P: AsRef<Path>>(style_path: P, index: usize) -> Result<Vec<f32>> {
-    if index >= NUM_STYLES {
-        return Err(anyhow!("Style-Index {} liegt außerhalb des gültigen Bereichs [0, {}].", index, NUM_STYLES - 1));
-    }
-    
     let mut file = File::open(style_path.as_ref())
         .map_err(|e| anyhow!("Fehler beim Öffnen der Style-Datei {:?}: {}", style_path.as_ref(), e))?;
-    
-    let metadata = file.metadata()
-        .map_err(|e| anyhow!("Fehler beim Lesen der Metadaten der Style-Datei: {}", e))?;
-    
-    const EXPECTED_SIZE: u64 = (NUM_STYLES * STYLE_DIMENSION * std::mem::size_of::<f32>()) as u64;
 
-    if metadata.len() != EXPECTED_SIZE {
-        return Err(anyhow!(
-            "Unerwartete Größe der Style-Datei. Erwartet: {} Bytes ({} Styles), Gefunden: {} Bytes",
-            EXPECTED_SIZE,
-            NUM_STYLES,
-            metadata.len()
-        ));
+    let bytes_per_style = (STYLE_DIMENSION * std::mem::size_of::<f32>()) as u64;
+    let file_size = file.metadata()?.len();
+
+    if file_size % bytes_per_style != 0 {
+        return Err(anyhow!("Ungültige Größe der Style-Datei: {} Bytes", file_size));
     }
 
-    let total_elements = (metadata.len() / std::mem::size_of::<f32>() as u64) as usize;
-    let mut style_matrix = Vec::with_capacity(total_elements);
-
-    for _ in 0..total_elements {
-        let value = file.read_f32::<LittleEndian>()
-            .map_err(|e| anyhow!("Fehler beim Lesen der f32-Werte aus der Style-Datei: {}", e))?;
-        style_matrix.push(value);
+    let num_styles = (file_size / bytes_per_style) as usize;
+    if index >= num_styles {
+        return Err(anyhow!("Style-Index {} außerhalb des Bereichs [0, {}]", index, num_styles - 1));
     }
-    
-    let start_index = index * STYLE_DIMENSION;
-    let end_index = start_index + STYLE_DIMENSION;
 
-    Ok(style_matrix[start_index..end_index].to_vec())
+    file.seek(SeekFrom::Start(index as u64 * bytes_per_style))?;
+
+    let mut style = Vec::with_capacity(STYLE_DIMENSION);
+    for _ in 0..STYLE_DIMENSION {
+        style.push(file.read_f32::<LittleEndian>()?);
+    }
+
+    Ok(style)
 }
 
 // --- KOKORO TTS MODEL ---
 
 pub struct KokoroTtsModel {
     session: Session,
+    variant: ModelVariant,
 }
 
 impl KokoroTtsModel {
-    pub fn new<P: AsRef<Path>>(model_path: P) -> std::result::Result<Self, OrtError> {
-        ort::init()
-            .with_name("kokoro-tts-inference")
-            .commit();
-
+    pub fn new<P: AsRef<Path>>(model_path: P, variant: ModelVariant) -> std::result::Result<Self, OrtError> {
         let session = Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level1)?
             .commit_from_file(model_path)?;
 
-        Ok(KokoroTtsModel { session })
+        Ok(KokoroTtsModel { session, variant })
     }
 
     pub fn synthesize_sync(
         &mut self,
         input_ids: Vec<i64>,
         style_vector: Vec<f32>,
-        speed_factor: f32
+        speed_factor: f32,
     ) -> Result<Vec<f32>> {
-
         let batch_size = 1;
         let sequence_length = input_ids.len();
         let style_dimension = style_vector.len();
-        
+
         let input_ids_array = Array2::from_shape_vec((batch_size, sequence_length), input_ids)
             .map_err(|_| anyhow!("Failed to reshape input_ids"))?;
         let input_ids_tensor = Tensor::from_array(input_ids_array.into_dyn())?;
@@ -221,36 +201,52 @@ impl KokoroTtsModel {
         let speed_array = Array1::from_elem(batch_size, speed_factor);
         let speed_tensor = Tensor::from_array(speed_array.into_dyn())?;
 
+        let token_input_name = match self.variant {
+            ModelVariant::English => "input_ids",
+            ModelVariant::German => "tokens",
+        };
+
         let inputs: Vec<(&str, SessionInputValue<'_>)> = vec![
-            ("input_ids", input_ids_tensor.into_dyn().into()),
+            (token_input_name, input_ids_tensor.into_dyn().into()),
             ("style", style_tensor.into_dyn().into()),
             ("speed", speed_tensor.into_dyn().into()),
         ];
-        
+
         let outputs: SessionOutputs = self.session.run(inputs)?;
 
         let output_array: ArrayD<f32> = outputs[0].try_extract_array()
             .map_err(|e| anyhow!("Fehler beim Extrahieren des Audio-Arrays: {}", e))?
             .into_owned();
 
-        let raw_audio_vector: Array1<f32> = output_array.slice(s![0, ..])
-            .to_owned()
-            .into_dimensionality()
-            .map_err(|e| anyhow!("Fehler bei der Dimensionskonvertierung des Audios: {}", e))?;
-        
+        let raw_audio_vector: Array1<f32> = if output_array.ndim() == 2 {
+            output_array.slice(s![0, ..]).to_owned()
+                .into_dimensionality()
+                .map_err(|e| anyhow!("Fehler bei der Dimensionskonvertierung des Audios: {}", e))?
+        } else {
+            output_array
+                .into_dimensionality()
+                .map_err(|e| anyhow!("Fehler bei der Dimensionskonvertierung des Audios: {}", e))?
+        };
+
         Ok(raw_audio_vector.to_vec())
     }
 }
 
 pub fn initialize_kokoro_model() -> Result<KokoroTtsModel> {
-    let model_dir = PathBuf::from(MODEL_DIR);
-    let model_path = model_dir.join(MODEL_FILE);
-
+    let model_path = Path::new("models/kokoro-tts/model.onnx");
     if !model_path.exists() {
         return Err(anyhow!("Kokoro Model-Datei nicht gefunden unter {:?}", model_path));
     }
+    KokoroTtsModel::new(model_path, ModelVariant::English)
+        .map_err(|e| anyhow!("Fehler bei der ONNX-Initialisierung: {:?}", e))
+}
 
-    KokoroTtsModel::new(&model_path)
+pub fn initialize_german_model() -> Result<KokoroTtsModel> {
+    let model_path = Path::new("models/kokoro-de/kokoro-martin.onnx");
+    if !model_path.exists() {
+        return Err(anyhow!("Deutsches Kokoro-Modell nicht gefunden unter {:?}", model_path));
+    }
+    KokoroTtsModel::new(model_path, ModelVariant::German)
         .map_err(|e| anyhow!("Fehler bei der ONNX-Initialisierung: {:?}", e))
 }
 

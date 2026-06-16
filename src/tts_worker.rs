@@ -2,17 +2,22 @@ use crate::{tts_engine, tts_utils, types};
 use serde::Deserialize;
 use std::collections::VecDeque;
 use tokio::sync::mpsc;
+use ort;
 
 const SAMPLE_RATE: usize = 24000;
 const PADDING_MS: usize = 25;
 const PADDING_SAMPLES: usize = (SAMPLE_RATE * PADDING_MS) / 1000;
 const NOISE_THRESHOLD: f32 = 0.005;
 
+fn default_language() -> String { String::from("en") }
+
 #[derive(Deserialize, Clone)]
 pub struct TtsSettings {
     pub voice: String,
     pub speed: f32,
     pub style_index: usize,
+    #[serde(default = "default_language")]
+    pub language: String, // "en" oder "de"
 }
 
 impl Default for TtsSettings {
@@ -21,7 +26,15 @@ impl Default for TtsSettings {
             voice: String::from("en-us"),
             speed: 1.0,
             style_index: 10,
+            language: String::from("en"),
         }
+    }
+}
+
+fn style_path_for(language: &str) -> &'static std::path::Path {
+    match language {
+        "de" => std::path::Path::new("models/kokoro-de/martin.bin"),
+        _    => std::path::Path::new("models/kokoro-tts/am_michael.bin"),
     }
 }
 
@@ -43,12 +56,15 @@ impl TtsModule {
         // Wir nutzen std::thread, da die Inferenz (ONNX/Kokoro) CPU-gebunden ist
         // und Tokio-Executor-Threads nicht blockieren sollte.
         std::thread::spawn(move || {
-            let mut model =
-                tts_engine::initialize_kokoro_model().expect("Modell-Load fehlgeschlagen");
-            let style_path = std::path::Path::new("models/kokoro-tts/am_michael.bin");
-            let mut current_style_vec =
-                tts_engine::load_style_vector(style_path, 10).expect("Style-Fehler");
+            ort::init().with_name("kokoro-tts-inference").commit();
+            let mut model_en =
+                tts_engine::initialize_kokoro_model().expect("Englisches Modell nicht ladbar");
+            let mut model_de =
+                tts_engine::initialize_german_model().expect("Deutsches Modell nicht ladbar");
             let mut current_settings = TtsSettings::default();
+            let mut current_style_vec =
+                tts_engine::load_style_vector(style_path_for(&current_settings.language), current_settings.style_index)
+                    .expect("Style-Fehler");
             let mut queue = VecDeque::new();
             let mut current_full_text = String::new();
             let mut current_total_length = 0;
@@ -63,10 +79,13 @@ impl TtsModule {
                             current_full_text = text.clone();
                             current_total_length = current_full_text.len();
                             chunk_counter = 0;
-                            if settings.style_index != current_settings.style_index {
-                                if let Ok(s) =
-                                    tts_engine::load_style_vector(style_path, settings.style_index)
-                                {
+                            let style_changed = settings.style_index != current_settings.style_index
+                                || settings.language != current_settings.language;
+                            if style_changed {
+                                if let Ok(s) = tts_engine::load_style_vector(
+                                    style_path_for(&settings.language),
+                                    settings.style_index,
+                                ) {
                                     current_style_vec = s;
                                 }
                             }
@@ -79,21 +98,20 @@ impl TtsModule {
                         TtsCommand::AddText { content } => {
                             current_full_text.push_str(&content);
                             current_total_length = current_full_text.len();
-                            let chunks = tts_utils::split_text_with_offsets(&content);
-                            // Offsets müssen relativ zum Gesamttext sein; split_text_with_offsets gibt Offsets relativ zum content.
-                            // Wir müssen sie anpassen, da content an das Ende von current_full_text angehängt wird.
                             let base_offset = current_total_length - content.len();
+                            let chunks = tts_utils::split_text_with_offsets(&content);
                             for (chunk_text, start, end) in chunks {
-                                let global_start = base_offset + start;
-                                let global_end = base_offset + end;
-                                queue.push_back((chunk_text, global_start, global_end));
+                                queue.push_back((chunk_text, base_offset + start, base_offset + end));
                             }
                         }
                         TtsCommand::UpdateSettings { settings } => {
-                            if settings.style_index != current_settings.style_index {
-                                if let Ok(s) =
-                                    tts_engine::load_style_vector(style_path, settings.style_index)
-                                {
+                            let style_changed = settings.style_index != current_settings.style_index
+                                || settings.language != current_settings.language;
+                            if style_changed {
+                                if let Ok(s) = tts_engine::load_style_vector(
+                                    style_path_for(&settings.language),
+                                    settings.style_index,
+                                ) {
                                     current_style_vec = s;
                                 }
                             }
@@ -117,8 +135,12 @@ impl TtsModule {
                         let _ = audio_tx.send(metadata);
                         chunk_counter += 1;
 
+                        let model = match current_settings.language.as_str() {
+                            "de" => &mut model_de,
+                            _    => &mut model_en,
+                        };
                         if let Some(audio) = process_audio_sync(
-                            &mut model,
+                            model,
                             &text,
                             &current_settings,
                             &current_style_vec,

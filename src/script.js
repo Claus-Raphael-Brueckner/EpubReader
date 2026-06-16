@@ -1,5 +1,3 @@
-const menu = document.getElementById("custom-menu");
-
 // IPC Message Handler für Server-Antworten
 if (window.ipc && window.ipc.onMessage) {
   window.ipc.onMessage((message) => {
@@ -54,6 +52,8 @@ const SERVER_URL = "ws://127.0.0.1:63533/ws";
 
 // 1. Rechtsklick abfangen
 document.addEventListener("contextmenu", (event) => {
+  const menu = document.getElementById("custom-menu");
+  if (!menu) return;
   event.preventDefault();
   menu.style.left = `${event.pageX}px`;
   menu.style.top = `${event.pageY}px`;
@@ -62,8 +62,8 @@ document.addEventListener("contextmenu", (event) => {
 
 // 2. Menü schließen bei Linksklick
 document.addEventListener("click", (event) => {
-  menu.style.display = "none";
-  // Setze Cursor an Klickposition, wenn im Viewer geklickt wird
+  const menu = document.getElementById("custom-menu");
+  if (menu) menu.style.display = "none";
   setCursorAtPosition(event);
 });
 
@@ -306,12 +306,10 @@ function updatePlaybackButtons() {
 
   if (playButton) {
     const sel = window.getSelection();
-    const hasSelection = sel.toString().trim().length > 0;
+    const hasSelection = sel.toString().trim().length > 0 || currentSelection.length > 0;
     const hasCursor = cursorPosition !== null;
 
-    // Play button ist aktiv, wenn entweder Text ausgewählt ist oder Cursor positioniert ist
-    // UND nicht bereits spielt (außer wenn pausiert)
-    const canPlay = (hasSelection || hasCursor) && (!isPlaying || isPaused);
+    const canPlay = hasSelection || hasCursor;
     playButton.disabled = !canPlay;
 
     // Update button text based on selection
@@ -410,9 +408,7 @@ function initAudio() {
 }
 
 function handleAudioChunk(arrayBuffer) {
-  // Wenn pausiert, ignoriere den Chunk (er geht verloren)
-  if (isPaused) {
-    console.log("Ignoring audio chunk while paused");
+  if (!isPlaying || isPaused) {
     return;
   }
 
@@ -438,7 +434,17 @@ function handleAudioChunk(arrayBuffer) {
   // Event-Handler zum Aufräumen, wenn das Stück fertig gespielt hat
   source.onended = () => {
     activeSources = activeSources.filter((s) => s !== source);
-    // Highlight wird vor dem nächsten Chunk entfernt (in highlightText)
+    if (activeSources.length === 0) {
+      setTimeout(() => {
+        if (activeSources.length === 0 && isPlaying) {
+          isPlaying = false;
+          isPaused = false;
+          currentSelection = "";
+          removeHighlight();
+          updatePlaybackButtons();
+        }
+      }, 500);
+    }
   };
 
   const currentTime = audioContext.currentTime;
@@ -656,14 +662,14 @@ let ttsSettings = {
   voice: "en-us",
   speed: 1.0,
   style_index: 10,
+  language: "en",
 };
 
 function updateTTSSettings() {
   ttsSettings.voice = ttsLanguage === "de" ? "de" : "en-us";
   ttsSettings.speed = ttsSpeed;
-  // style_index bleibt 10 (default)
+  ttsSettings.language = ttsLanguage;
 
-  // Einstellungen an Server senden
   sendSettingsToServer();
 }
 
@@ -778,6 +784,21 @@ function createTTSControlPanel() {
   document.body.appendChild(container);
 
   // Event Handler
+  container.addEventListener("mousedown", (e) => {
+    if (["SELECT", "INPUT", "TEXTAREA"].includes(e.target.tagName)) return;
+    e.preventDefault();
+    const sel = window.getSelection();
+    if (sel.rangeCount > 0 && sel.toString().trim().length > 0) {
+      const savedRange = sel.getRangeAt(0).cloneRange();
+      requestAnimationFrame(() => {
+        const s = window.getSelection();
+        if (s.toString().trim().length === 0) {
+          s.removeAllRanges();
+          s.addRange(savedRange);
+        }
+      });
+    }
+  });
   toggleButton.addEventListener("click", (e) => {
     e.stopPropagation();
     const isExpanded = toggleButton.classList.contains("expanded");
@@ -835,22 +856,22 @@ function createTTSControlPanel() {
 
   // Play Button
   playButton.addEventListener("click", () => {
-    const sel = window.getSelection();
-    const hasSelection = sel.toString().trim().length > 0;
+    const liveSelection = window.getSelection().toString().trim();
+    const hasSelection = liveSelection.length > 0 || currentSelection.length > 0;
 
     if (hasSelection) {
-      // Auswahl abspielen
       read();
     } else if (cursorPosition) {
-      // Ab Cursor-Position spielen - kontinuierlich bis zum Ende
       startContinuousPlaybackFromCursor();
     }
   });
 
   // Pause Button
+  pauseButton.addEventListener("mousedown", (e) => e.preventDefault());
   pauseButton.addEventListener("click", pausePlayback);
 
   // Stop Button
+  stopButton.addEventListener("mousedown", (e) => e.preventDefault());
   stopButton.addEventListener("click", stopPlayback);
 
   // Open File Button

@@ -6,6 +6,63 @@ use epub::doc::EpubDoc;
 use std::io::Cursor;
 use regex::Regex;
 
+pub fn get_welcome_html() -> String {
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8">
+  <title>EPUB Reader</title>
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      display: flex; align-items: center; justify-content: center;
+      min-height: 100vh; background: #f0f0f0; font-family: sans-serif;
+    }}
+    .open-btn {{
+      background: #6f42c1; color: white; border: none; border-radius: 16px;
+      padding: 32px 64px; font-size: 1.8rem; font-weight: bold; cursor: pointer;
+      box-shadow: 0 6px 24px rgba(111,66,193,0.35); transition: all 0.15s;
+    }}
+    .open-btn:hover {{ background: #5a32a3; transform: translateY(-3px); box-shadow: 0 10px 28px rgba(111,66,193,0.45); }}
+    .open-btn:active {{ transform: translateY(0); }}
+    .open-btn:disabled {{ background: #999; cursor: not-allowed; transform: none; box-shadow: none; }}
+  </style>
+</head>
+<body>
+  <button class="open-btn" onclick="document.getElementById('epub-input').click()">Open eBook</button>
+  <input id="epub-input" type="file" accept=".epub" style="display:none" onchange="loadEpub(this.files[0])">
+  <script>
+  function loadEpub(file) {{
+    if (!file) return;
+    const btn = document.querySelector('.open-btn');
+    btn.textContent = 'Loading…';
+    btn.disabled = true;
+    const reader = new FileReader();
+    reader.onload = e => {{
+      const bytes = new Uint8Array(e.target.result);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      fetch('/load-epub', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ filename: file.name, content: btoa(bin) }})
+      }})
+      .then(r => r.json())
+      .then(d => {{
+        if (d.success) location.reload();
+        else {{ btn.textContent = 'Open eBook'; btn.disabled = false; alert('Fehler beim Laden: ' + file.name); }}
+      }})
+      .catch(() => {{ btn.textContent = 'Open eBook'; btn.disabled = false; alert('Netzwerkfehler'); }});
+    }};
+    reader.readAsArrayBuffer(file);
+  }}
+  </script>
+</body>
+</html>"#
+    )
+}
+
 pub fn get_xhtml(epub_bytes: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
     let mut doc = EpubDoc::from_reader(Cursor::new(epub_bytes))?;
     
@@ -47,14 +104,7 @@ pub fn get_xhtml(epub_bytes: &[u8]) -> Result<String, Box<dyn std::error::Error>
 
     html_output.push_str(&format!(
         r#"</div>
-        <div id="custom-menu" style="display: none; position: absolute; z-index: 10000; background: white; border: 1px solid            #ccc; box-shadow: 2px 2px 5px rgba(0,0,0,0.2);">
-          <ul style="list-style: none; margin: 0; padding: 5px;">
-            <li onclick="read()" style="cursor: pointer; padding: 5px 10px;">Vorlesen</li>
-          </ul>
-        </div>
-        <script>
-        {script}
-        </script>
+        <script>{script}</script>
         </body></html>"#,
         script = script
     ));

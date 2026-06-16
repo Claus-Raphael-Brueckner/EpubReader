@@ -58,16 +58,14 @@ struct LoadEpubRequest {
 
 use crate::tts_worker::TtsModule;
 struct AppState {
-    doc: Mutex<EpubDoc<Cursor<Vec<u8>>>>,
-    epub_bytes: Mutex<Vec<u8>>,
+    doc: Mutex<Option<EpubDoc<Cursor<Vec<u8>>>>>,
+    epub_bytes: Mutex<Option<Vec<u8>>>,
     tts: TtsModule,
     audio_broadcast_tx: tokio::sync::broadcast::Sender<BroadcastMessage>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let file_name = "ebook.epub";
-
     // 1. Audio-Infrastruktur aufbauen
     let (audio_tx, mut audio_rx) = tokio::sync::mpsc::unbounded_channel::<BroadcastMessage>();
     let (bcast_tx, _) = tokio::sync::broadcast::channel::<BroadcastMessage>(32);
@@ -81,13 +79,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // 2. EPUB Dokument für den State laden
-    let data = std::fs::read(file_name).expect("EPUB Datei nicht gefunden");
-    let doc = EpubDoc::from_reader(Cursor::new(data.clone())).expect("Fehler beim Parsen");
-
     let shared_state = Arc::new(AppState {
-        doc: Mutex::new(doc),
-        epub_bytes: Mutex::new(data),
+        doc: Mutex::new(None),
+        epub_bytes: Mutex::new(None),
         tts: tts_module,
         audio_broadcast_tx: bcast_tx,
     });
@@ -116,25 +110,30 @@ async fn handle_resource(
 ) -> impl IntoResponse {
     if params.path == "reader.html" {
         let epub_bytes = state.epub_bytes.lock().await;
-        match get_xhtml(&epub_bytes) {
-            Ok(html_content) => {
-                return (
+        match epub_bytes.as_ref() {
+            None => return (
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                tts_document_parsing::get_welcome_html(),
+            ).into_response(),
+            Some(bytes) => match get_xhtml(bytes) {
+                Ok(html_content) => return (
                     [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
                     html_content,
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                eprintln!("Fehler in get_xhtml: {}", e);
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                ).into_response(),
+                Err(e) => {
+                    eprintln!("Fehler in get_xhtml: {}", e);
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
             }
         }
     }
 
-    // Sperre den Mutex, um auf das EpubDoc zuzugreifen
-    let mut doc = state.doc.lock().await;
+    let mut doc_guard = state.doc.lock().await;
+    let doc = match doc_guard.as_mut() {
+        None => return StatusCode::NOT_FOUND.into_response(),
+        Some(d) => d,
+    };
 
-    // Wir nutzen get_resource_by_path, um die Bytes direkt zu laden
     match doc.get_resource_by_path(&params.path) {
         Some(bytes) => {
             // Bestimme den MIME-Type anhand der Dateiendung im Pfad
@@ -182,8 +181,8 @@ async fn load_epub_handler(
 
     match EpubDoc::from_reader(Cursor::new(epub_bytes.clone())) {
         Ok(doc) => {
-            *state.doc.lock().await = doc;
-            *state.epub_bytes.lock().await = epub_bytes;
+            *state.doc.lock().await = Some(doc);
+            *state.epub_bytes.lock().await = Some(epub_bytes);
             println!("Successfully loaded EPUB: {}", request.filename);
             (
                 StatusCode::OK,

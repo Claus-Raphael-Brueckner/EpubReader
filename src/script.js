@@ -126,7 +126,7 @@ function stopAudio() {
   clearTimeout(endCheckTimer);
   highlightTimers.forEach(t => clearTimeout(t));
   highlightTimers = [];
-  activeSources.forEach(s => { try { s.stop(); s.disconnect(); } catch(e) {} });
+  activeSources.forEach(s => { s.onended = null; try { s.stop(); s.disconnect(); } catch(e) {} });
   activeSources = [];
   metadataQueue = [];
   nextStartTime = 0;

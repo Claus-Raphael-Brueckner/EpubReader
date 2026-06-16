@@ -38,6 +38,7 @@ struct ResourceQuery {
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
 enum IpcCommand {
     Speak {
+        session_id: u64,
         content: String,
         settings: TtsSettings,
     },
@@ -233,15 +234,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     }
                 }
                 BroadcastMessage::TextChunk {
+                    session_id,
                     chunk_index,
                     start_offset,
                     end_offset,
                     text,
                     total_length,
                 } => {
-                    // Versende Metadaten als JSON
                     let json = serde_json::json!({
                         "type": "text_chunk",
+                        "session_id": session_id,
                         "chunk_index": chunk_index,
                         "start_offset": start_offset,
                         "end_offset": end_offset,
@@ -267,9 +269,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             if let Message::Text(text) = msg {
                 if let Ok(cmd) = serde_json::from_str::<IpcCommand>(&text) {
                     match cmd {
-                        IpcCommand::Speak { content, settings } => {
-                            // Den TTS-Vorgang anstoßen
-                            state_for_recv.tts.speak(content, settings);
+                        IpcCommand::Speak { session_id, content, settings } => {
+                            state_for_recv.tts.speak(session_id, content, settings);
                         }
                         IpcCommand::AddText { content } => {
                             let sentences = split_into_sentences(&content);

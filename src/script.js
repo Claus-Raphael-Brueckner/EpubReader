@@ -5,14 +5,16 @@ const SAMPLE_RATE = 24000;
 // === STATE ===
 let socket        = null;
 let audioCtx      = null;
-let nextStartTime = 0;
-let activeSources = [];
-let metadataQueue = [];
-let endCheckTimer = null;
+let nextStartTime  = 0;
+let activeSources  = [];
+let metadataQueue  = [];
+let highlightTimers = [];
+let endCheckTimer  = null;
 
 let isPlaying  = false;
 let isPaused   = false;
 let waitingForFirstChunk = false;
+let sessionId  = 0;
 let isContinuous    = false;
 let continuousText  = "";
 let spokenLength    = 0;
@@ -44,9 +46,10 @@ function connect() {
     } else {
       try {
         const msg = JSON.parse(event.data);
-        if (msg.type === "text_chunk" && isPlaying && !isPaused) {
-          // First text_chunk after a new SPEAK signals the session boundary —
-          // any audio that arrived before this belongs to the previous session.
+        if (msg.type === "text_chunk" && isPlaying && !isPaused
+            && msg.session_id === sessionId) {
+          // First matching text_chunk confirms the new session has started;
+          // audio arriving before this belonged to the old session.
           waitingForFirstChunk = false;
           metadataQueue.push(msg);
         }
@@ -83,12 +86,14 @@ function onAudioChunk(buffer) {
   // Fire highlight when this buffer actually starts playing, not when it arrives
   if (metadataQueue.length > 0) {
     const meta = metadataQueue.shift();
+    const snap = sessionId;
     const delay = Math.max(0, (nextStartTime - now) * 1000);
-    setTimeout(() => {
-      if (!isPlaying || isPaused) return;
+    const t = setTimeout(() => {
+      if (!isPlaying || isPaused || sessionId !== snap) return;
       spokenLength = resumeOffset + (meta.end_offset ?? (spokenLength - resumeOffset + meta.text.length));
       highlight(meta.text);
     }, delay);
+    highlightTimers.push(t);
   }
 
   source.start(nextStartTime);
@@ -119,6 +124,8 @@ function onPlaybackEnded() {
 
 function stopAudio() {
   clearTimeout(endCheckTimer);
+  highlightTimers.forEach(t => clearTimeout(t));
+  highlightTimers = [];
   activeSources.forEach(s => { try { s.stop(); s.disconnect(); } catch(e) {} });
   activeSources = [];
   metadataQueue = [];
@@ -137,9 +144,10 @@ function sendSettings() {
 }
 
 function sendSpeak(text) {
+  sessionId++;
   waitingForFirstChunk = true;
   send({ type: "STOP" });
-  send({ type: "SPEAK", content: text, settings: ttsSettings });
+  send({ type: "SPEAK", session_id: sessionId, content: text, settings: ttsSettings });
 }
 
 // === PLAYBACK ===

@@ -39,7 +39,7 @@ fn style_path_for(language: &str) -> &'static std::path::Path {
 }
 
 pub enum TtsCommand {
-    Speak { text: String, settings: TtsSettings },
+    Speak { session_id: u64, text: String, settings: TtsSettings },
     AddText { content: String },
     ClearQueue,
     UpdateSettings { settings: TtsSettings },
@@ -65,20 +65,30 @@ impl TtsModule {
             let mut current_style_vec =
                 tts_engine::load_style_vector(style_path_for(&current_settings.language), current_settings.style_index)
                     .expect("Style-Fehler");
-            let mut queue = VecDeque::new();
+            let mut queue: VecDeque<(String, usize, usize)> = VecDeque::new();
             let mut current_full_text = String::new();
             let mut current_total_length = 0;
             let mut chunk_counter = 0;
+            let mut current_session_id: u64 = 0;
 
-            loop {
-                // 1. Befehle abarbeiten (Nicht blockierend)
+            // Drain the command channel and apply all pending commands.
+            // Returns the session_id that was active after draining.
+            let drain_commands = |cmd_rx: &mut mpsc::UnboundedReceiver<TtsCommand>,
+                                  queue: &mut VecDeque<(String, usize, usize)>,
+                                  current_full_text: &mut String,
+                                  current_total_length: &mut usize,
+                                  chunk_counter: &mut usize,
+                                  current_session_id: &mut u64,
+                                  current_settings: &mut TtsSettings,
+                                  current_style_vec: &mut Vec<f32>| {
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
-                        TtsCommand::Speak { text, settings } => {
+                        TtsCommand::Speak { session_id, text, settings } => {
                             queue.clear();
-                            current_full_text = text.clone();
-                            current_total_length = current_full_text.len();
-                            chunk_counter = 0;
+                            *current_session_id = session_id;
+                            *current_full_text = text.clone();
+                            *current_total_length = current_full_text.len();
+                            *chunk_counter = 0;
                             let style_changed = settings.style_index != current_settings.style_index
                                 || settings.language != current_settings.language;
                             if style_changed {
@@ -86,19 +96,19 @@ impl TtsModule {
                                     style_path_for(&settings.language),
                                     settings.style_index,
                                 ) {
-                                    current_style_vec = s;
+                                    *current_style_vec = s;
                                 }
                             }
-                            current_settings = settings;
-                            let chunks = tts_utils::split_text_with_offsets(&current_full_text);
+                            *current_settings = settings;
+                            let chunks = tts_utils::split_text_with_offsets(current_full_text);
                             for (chunk_text, start, end) in chunks {
                                 queue.push_back((chunk_text, start, end));
                             }
                         }
                         TtsCommand::AddText { content } => {
                             current_full_text.push_str(&content);
-                            current_total_length = current_full_text.len();
-                            let base_offset = current_total_length - content.len();
+                            *current_total_length = current_full_text.len();
+                            let base_offset = *current_total_length - content.len();
                             let chunks = tts_utils::split_text_with_offsets(&content);
                             for (chunk_text, start, end) in chunks {
                                 queue.push_back((chunk_text, base_offset + start, base_offset + end));
@@ -112,20 +122,31 @@ impl TtsModule {
                                     style_path_for(&settings.language),
                                     settings.style_index,
                                 ) {
-                                    current_style_vec = s;
+                                    *current_style_vec = s;
                                 }
                             }
-                            current_settings = settings;
+                            *current_settings = settings;
                         }
-                        TtsCommand::ClearQueue => queue.clear(),
+                        TtsCommand::ClearQueue => {
+                            queue.clear();
+                        }
                     }
                 }
+            };
 
-                // 2. Queue abarbeiten
+            loop {
+                drain_commands(
+                    &mut cmd_rx, &mut queue, &mut current_full_text,
+                    &mut current_total_length, &mut chunk_counter, &mut current_session_id,
+                    &mut current_settings, &mut current_style_vec,
+                );
+
                 if let Some((text, start, end)) = queue.pop_front() {
                     if !text.trim().is_empty() {
-                        // Sende Metadaten vor der Audio-Synthese
+                        let chunk_session = current_session_id;
+
                         let metadata = types::BroadcastMessage::TextChunk {
+                            session_id: chunk_session,
                             chunk_index: chunk_counter,
                             start_offset: start,
                             end_offset: end,
@@ -139,17 +160,23 @@ impl TtsModule {
                             "de" => &mut model_de,
                             _    => &mut model_en,
                         };
-                        if let Some(audio) = process_audio_sync(
-                            model,
-                            &text,
-                            &current_settings,
-                            &current_style_vec,
-                        ) {
-                            let _ = audio_tx.send(types::BroadcastMessage::Audio { data: audio });
+                        let audio = process_audio_sync(model, &text, &current_settings, &current_style_vec);
+
+                        // Re-drain after blocking synthesis: a new SPEAK may have arrived.
+                        drain_commands(
+                            &mut cmd_rx, &mut queue, &mut current_full_text,
+                            &mut current_total_length, &mut chunk_counter, &mut current_session_id,
+                            &mut current_settings, &mut current_style_vec,
+                        );
+
+                        // Discard audio if a newer session superseded this one.
+                        if chunk_session == current_session_id {
+                            if let Some(data) = audio {
+                                let _ = audio_tx.send(types::BroadcastMessage::Audio { data });
+                            }
                         }
                     }
                 } else {
-                    // Wenn nichts zu tun ist, kurz schlafen um CPU zu sparen
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
@@ -158,8 +185,8 @@ impl TtsModule {
         Self { tx: cmd_tx }
     }
 
-    pub fn speak(&self, text: String, settings: TtsSettings) {
-        let _ = self.tx.send(TtsCommand::Speak { text, settings });
+    pub fn speak(&self, session_id: u64, text: String, settings: TtsSettings) {
+        let _ = self.tx.send(TtsCommand::Speak { session_id, text, settings });
     }
 
     pub fn enqueue(&self, text: String) {

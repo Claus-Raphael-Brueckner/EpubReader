@@ -12,6 +12,8 @@ pub enum BroadcastMessage {
     },
     /// Metadata about a text chunk that will be synthesized next.
     TextChunk {
+        /// Monotonically increasing ID of the SPEAK command that produced this chunk.
+        session_id: u64,
         /// Index of the chunk within the current utterance.
         chunk_index: usize,
         /// Character offset of this chunk's start within the original text.

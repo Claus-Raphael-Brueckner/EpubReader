@@ -41,8 +41,10 @@ pub fn get_welcome_html() -> String {
     const reader = new FileReader();
     reader.onload = e => {{
       const bytes = new Uint8Array(e.target.result);
+      const CHUNK = 8192;
       let bin = '';
-      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      for (let i = 0; i < bytes.length; i += CHUNK)
+        bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
       fetch('/load-epub', {{
         method: 'POST',
         headers: {{ 'Content-Type': 'application/json' }},

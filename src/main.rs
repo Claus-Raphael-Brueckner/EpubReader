@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use axum::{
     Router,
-    extract::{Json, Query, State},
+    extract::{DefaultBodyLimit, Json, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -92,6 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/ws", get(ws_handler))
         .route("/resource", get(handle_resource))
         .route("/load-epub", post(load_epub_handler))
+        .layer(DefaultBodyLimit::max(256 * 1024 * 1024)) // 256 MB
         .with_state(shared_state);
 
     // 4. Server-Start auf festem Port
